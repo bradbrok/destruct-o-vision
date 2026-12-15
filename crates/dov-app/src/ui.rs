@@ -183,12 +183,9 @@ impl AppUi {
         egui::Panel::top("menu")
             .frame(bar(BG, 9))
             .show(ui, |ui| self.menu_bar(ui, rack, f, actions));
-        egui::Panel::top("tools")
+        egui::Panel::bottom("strip")
             .frame(bar(SURFACE, 7))
-            .show(ui, |ui| self.toolbar(ui, rack, actions));
-        egui::Panel::bottom("status")
-            .frame(bar(BG, 4))
-            .show(ui, |ui| self.status_line(ui, rack, f));
+            .show(ui, |ui| self.toolbar(ui, rack, f, actions));
         if !self.monitor_hidden {
             let max = (ui.available_width() * 0.42).clamp(280.0, 620.0);
             egui::Panel::right("monitor")
@@ -273,46 +270,87 @@ impl AppUi {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, rack: &mut Rack, actions: &mut Vec<UiAction>) {
-        let wide = ui.available_width() > 870.0;
+    /// One control strip below the rack. Temporary messages share the
+    /// patch readout so the controls stay put while the player works.
+    fn toolbar(&mut self, ui: &mut Ui, rack: &mut Rack, f: &FrameData, actions: &mut Vec<UiAction>) {
+        let wide = ui.available_width() > 900.0;
         ui.horizontal(|ui| {
-            ui.set_height(28.0);
-            if theme::primary(ui, "+  Add module")
-                .on_hover_text("Search modules  ·  Tab")
+            ui.set_height(26.0);
+            ui.spacing_mut().item_spacing.x = if wide { 7.0 } else { 4.0 };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("+ Module").color(ACCENT))
+                        .stroke((1.0, ACCENT.gamma_multiply(0.7))),
+                )
+                .on_hover_text("Open the module library  ·  Tab")
                 .clicked()
             {
                 self.library.open(None);
             }
-            if ui
-                .add_enabled(rack.can_undo(), egui::Button::new("Undo"))
-                .clicked()
-            {
-                rack.undo();
-            }
-            if ui
-                .add_enabled(rack.can_redo(), egui::Button::new("Redo"))
-                .clicked()
-            {
-                rack.redo();
+            if wide {
+                if ui
+                    .add_enabled(rack.can_undo(), egui::Button::new("Undo").frame(false))
+                    .clicked()
+                {
+                    rack.undo();
+                }
+                if ui
+                    .add_enabled(rack.can_redo(), egui::Button::new("Redo").frame(false))
+                    .clicked()
+                {
+                    rack.redo();
+                }
             }
             ui.separator();
             if ui.button("Save").on_hover_text("Save patch").clicked() {
                 actions.push(UiAction::Save);
             }
-            if wide {
-                let name = patch_name(rack);
-                if rack.modified {
-                    led(ui, ACCENT).on_hover_text("Unsaved changes");
-                }
-                let w = (ui.available_width() - 420.0).clamp(50.0, 300.0);
-                ui.allocate_ui(vec2(w, 24.0), |ui| {
-                    ui.add(egui::Label::new(RichText::new(&name).color(MUTED)).truncate())
-                        .on_hover_text(name);
-                });
+            if rack.modified {
+                led(ui, ACCENT).on_hover_text("Unsaved changes");
             }
+            if let MovieState::Recording(since) = f.movie
+                && (wide || self.monitor_hidden)
+            {
+                led(ui, RED);
+                ui.colored_label(RED, format!("REC {}", clock(since.elapsed())));
+            }
+            let right = if wide { 413.0 } else { 337.0 };
+            let w = (ui.available_width() - right).max(42.0);
+            let name = patch_name(rack);
+            let readout = f.status.unwrap_or_else(|| {
+                if self.rack_view.dragging() {
+                    "Release to place  ·  Esc to cancel"
+                } else if rack.modules.is_empty() {
+                    "Press Tab to add a module"
+                } else {
+                    &name
+                }
+            });
+            ui.allocate_ui(vec2(w, 24.0), |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(readout).color(if f.status.is_some() {
+                        TEXT
+                    } else {
+                        MUTED
+                    }))
+                    .truncate(),
+                )
+                .on_hover_text(format!(
+                    "{readout}\n{}   ·   {}",
+                    plural(rack.modules.len(), "module"),
+                    plural(rack.cables.len(), "cable")
+                ));
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new("?").frame(false))
+                    .on_hover_text("Shortcuts  ·  F1")
+                    .clicked()
+                {
+                    self.help = true;
+                }
                 ui.toggle_value(&mut self.monitor_hidden, "Rack only")
-                    .on_hover_text("Toggle monitor sidebar  ·  M");
+                    .on_hover_text("Toggle monitor  ·  M");
                 ui.separator();
                 let view = &mut self.rack_view;
                 if ui.button("Fit").on_hover_text("Fit all modules  ·  F").clicked() {
@@ -324,7 +362,7 @@ impl AppUi {
                 }
                 if ui
                     .add_sized(
-                        [54.0, 24.0],
+                        [49.0, 24.0],
                         egui::Button::new(RichText::new(format!("{:.0}%", zoom * 100.0)).monospace())
                             .frame(false),
                     )
@@ -337,66 +375,9 @@ impl AppUi {
                     view.set_zoom(zoom / 1.25);
                 }
                 ui.separator();
-                ui.toggle_value(&mut view.dim_cables, "Dim cables")
-                    .on_hover_text("Dim cables  ·  C\nHover a jack to trace the signal");
+                ui.toggle_value(&mut view.dim_cables, if wide { "Dim cables" } else { "Dim" })
+                    .on_hover_text("Dim cables  ·  C");
             });
-        });
-    }
-
-    fn status_line(&mut self, ui: &mut Ui, rack: &Rack, f: &FrameData) {
-        ui.horizontal(|ui| {
-            let compact = ui.available_width() <= 870.0;
-            if let MovieState::Recording(since) = f.movie {
-                led(ui, RED);
-                ui.colored_label(RED, format!("REC {}", clock(since.elapsed())));
-            }
-            if compact {
-                if rack.modified {
-                    led(ui, ACCENT);
-                }
-                ui.add_sized([94.0, 22.0], egui::Label::new(patch_name(rack)).truncate());
-            } else {
-                ui.label(
-                    RichText::new(format!(
-                        "{}   ·   {}",
-                        plural(rack.modules.len(), "module"),
-                        plural(rack.cables.len(), "cable")
-                    ))
-                    .size(13.0)
-                    .color(MUTED),
-                );
-            }
-            ui.separator();
-            let hint = if let Some(message) = f.status {
-                message
-            } else if self.rack_view.dragging() {
-                "Release to place   ·   Esc to cancel"
-            } else if self.rack_view.hovered_module.is_some() {
-                "Double-click title to focus   ·   Shift-drag for fine control   ·   Right-click for options"
-            } else if rack.cables.is_empty() {
-                "Add a source, then drag its output to an input jack."
-            } else {
-                "Tab to add a module   ·   Drag between jacks to patch   ·   Pinch to zoom"
-            };
-            let w = (ui.available_width() - 90.0).max(1.0);
-            ui.add_sized(
-                [w, 24.0],
-                egui::Label::new(RichText::new(hint).size(13.0).color(if f.status.is_some() {
-                    TEXT
-                } else {
-                    MUTED
-                }))
-                .truncate()
-                .halign(egui::Align::Min),
-            )
-            .on_hover_text(hint);
-            if ui
-                .add(egui::Button::new("Shortcuts").frame(false))
-                .on_hover_text("F1")
-                .clicked()
-            {
-                self.help = true;
-            }
         });
     }
 
@@ -789,14 +770,7 @@ impl AppUi {
         ui.horizontal(|ui| {
             ui.label(theme::caption("OUTPUT"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if f.output_shown {
-                    "Focus window"
-                } else {
-                    "Show window"
-                };
-                if ui.button(label).clicked() {
-                    actions.push(UiAction::ShowOutput);
-                }
+                ui.label(RichText::new(raster.name()).monospace().size(12.0).color(GREEN));
             });
         });
         ui.add_space(3.0);
@@ -811,32 +785,42 @@ impl AppUi {
         );
         if response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Bring the output window forward")
+            .on_hover_text(if f.output_shown {
+                "Bring the output window forward"
+            } else {
+                "Show the output window"
+            })
             .clicked()
         {
             actions.push(UiAction::ShowOutput);
         }
+        let (w, h) = raster.active_size();
+        let rate = raster.nominal_rate();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(raster.name()).monospace().size(12.0).color(GREEN));
+            ui.label(
+                RichText::new(format!("{w}×{h}"))
+                    .monospace()
+                    .size(12.0)
+                    .color(MUTED),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (w, h) = raster.active_size();
-                let rate = raster.nominal_rate();
-                let details = if raster.interlaced {
-                    format!("{w}×{h}   {rate} Hz")
-                } else {
-                    format!("{rate} fps")
-                };
-                ui.label(RichText::new(details).size(12.0).monospace().color(MUTED));
+                let unit = if raster.interlaced { "Hz" } else { "fps" };
+                ui.label(
+                    RichText::new(format!("{rate} {unit}"))
+                        .size(12.0)
+                        .monospace()
+                        .color(MUTED),
+                );
             });
         });
         ui.add_space(3.0);
         ui.horizontal(|ui| {
             let button = vec2((width - ui.spacing().item_spacing.x) / 2.0, 31.0);
             let (title, color, hint) = match f.movie {
-                MovieState::Idle => ("Record".to_string(), TEXT, "Record an H.264 movie"),
+                MovieState::Idle => ("REC".to_string(), TEXT, "Record an H.264 movie"),
                 MovieState::Starting => ("Starting…".to_string(), ACCENT, "Cancel recording"),
                 MovieState::Recording(since) => {
-                    (format!("Stop  {}", clock(since.elapsed())), RED, "Stop recording")
+                    (format!("STOP  {}", clock(since.elapsed())), RED, "Stop recording")
                 }
                 MovieState::Finishing => ("Finishing…".to_string(), MUTED, "Saving the movie"),
             };
@@ -869,7 +853,7 @@ impl AppUi {
                 actions.extend(action);
             }
             if ui
-                .add_sized(button, egui::Button::new("Snapshot"))
+                .add_sized(button, egui::Button::new("STILL"))
                 .on_hover_text("Save a still and a rack screenshot to captures")
                 .clicked()
             {
@@ -883,7 +867,7 @@ impl AppUi {
                 ui.label(warning);
             }
         }
-        section(ui, "SIGNAL PROBE");
+        section(ui, "PROBE");
         if let Some(label) = &self.rack_view.probe_label {
             ui.label(label);
         }
@@ -916,11 +900,7 @@ impl AppUi {
             );
             ui.painter().vline(r.center().x, r.y_range(), (1.0, TEXT));
         } else {
-            ui.label(
-                RichText::new("Hover a jack to trace its signal.")
-                    .size(13.0)
-                    .color(MUTED),
-            );
+            ui.label(RichText::new("Hover a jack").size(13.0).color(MUTED));
             use dov_core::PortKind;
             ui.add_space(3.0);
             egui::Grid::new("signal types")
@@ -950,13 +930,23 @@ impl AppUi {
                     }
                 });
         }
-        section(ui, "RACK OVERVIEW");
+        divider(ui);
+        ui.horizontal(|ui| {
+            ui.label(theme::caption("RACK"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{}   ·   {}",
+                        plural(rack.modules.len(), "module"),
+                        plural(rack.cables.len(), "cable")
+                    ))
+                    .size(12.0)
+                    .color(MUTED),
+                );
+            });
+        });
+        ui.add_space(3.0);
         self.rack_view.navigator(ui, rack);
-        ui.label(
-            RichText::new("Click a module to zoom in. Drag to pan.")
-                .size(13.0)
-                .color(MUTED),
-        );
         divider(ui);
         egui::CollapsingHeader::new("Engine")
             .default_open(false)
@@ -1197,31 +1187,33 @@ fn bar(color: Color32, y: i8) -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(14, y))
 }
 
+/// A punched-out eye and a broken V, like a tiny maker's stamp.
 fn brand(ui: &mut Ui, full: bool) {
-    let (r, _) = ui.allocate_exact_size(vec2(31.0, 20.0), egui::Sense::hover());
-    // A short strip of broadcast color bars.
-    for (i, color) in [
-        Color32::from_rgb(255, 213, 98),
-        ACCENT,
-        RED,
-        Color32::from_rgb(188, 128, 245),
-        Color32::from_rgb(98, 206, 241),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let at = r.min + vec2(i as f32 * 6.5, 0.0);
-        ui.painter()
-            .rect_filled(egui::Rect::from_min_size(at, vec2(5.0, 20.0)), 1.0, color);
+    let (r, response) = ui.allocate_exact_size(vec2(40.0, 23.0), egui::Sense::hover());
+    response.on_hover_text("Destruct-O-Vision");
+    let p = ui.painter();
+    let c = r.center();
+    for side in [-1.0, 1.0] {
+        let path = (0..=16)
+            .map(|k| {
+                let t = k as f32 / 16.0;
+                c + vec2(t * 36.0 - 18.0, side * (t * std::f32::consts::PI).sin() * 9.0)
+            })
+            .collect();
+        p.add(egui::Shape::line(path, Stroke::new(2.0, ACCENT)));
     }
+    p.circle_filled(c, 6.0, ACCENT);
+    p.line_segment([c + vec2(-5.0, -5.0), c + vec2(0.0, 4.0)], (2.5, BG));
+    p.line_segment([c + vec2(0.0, 4.0), c + vec2(7.0, -8.0)], (2.5, BG));
     if full {
         ui.label(
-            RichText::new("DESTRUCT-O-VISION")
+            RichText::new("D/O/V")
                 .monospace()
-                .size(15.0)
-                .extra_letter_spacing(0.7)
+                .size(16.0)
+                .extra_letter_spacing(1.8)
                 .color(TEXT),
-        );
+        )
+        .on_hover_text("Destruct-O-Vision");
     }
 }
 
@@ -1284,8 +1276,9 @@ fn beat_lights(ui: &mut Ui, beats: f64) {
         } else {
             Color32::from_gray(60)
         };
+        let ray = vec2(2.4, -[7.0, 4.0, 5.5, 4.0][k]);
         ui.painter()
-            .rect_filled(egui::Rect::from_center_size(center, vec2(9.0, 11.0)), 2.0, color);
+            .line_segment([center - ray, center + ray], Stroke::new(5.0, color));
     }
 }
 

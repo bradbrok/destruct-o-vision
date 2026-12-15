@@ -428,6 +428,61 @@ const RECESS: Color32 = Color32::from_rgb(13, 15, 19);
 const LABEL: Color32 = Color32::from_rgb(211, 216, 222);
 const AMBER: Color32 = Color32::from_rgb(255, 202, 135);
 
+/// The screen print and Bakelite caps follow the instrument, so repeated
+/// modules read as the same piece of hardware wherever they are patched.
+#[derive(Clone, Copy)]
+pub struct Finish {
+    pub face: Color32,
+    pub ink: Color32,
+    pub accent: Color32,
+    pub cap: Color32,
+}
+
+pub fn finish(desc: &ModuleDesc, custom_art: bool) -> Finish {
+    let rgb = Color32::from_rgb;
+    let cream = rgb(249, 238, 207);
+    let carbon = rgb(24, 25, 30);
+    let scarlet = rgb(209, 53, 34);
+    let mint = rgb(107, 233, 188);
+    let orange = rgb(255, 129, 51);
+    let silver = rgb(201, 204, 198);
+    let blue = rgb(40, 61, 160);
+    let (face, ink, accent, cap) = if custom_art {
+        (theme::RAISED, LABEL, category_color(desc.category), carbon)
+    } else {
+        match desc.id {
+            "dov.vco" | "dov.ramps" => (rgb(235, 225, 199), carbon, scarlet, scarlet),
+            "dov.text3d" | "dov.text" => (rgb(42, 45, 49), cream, orange, cream),
+            "dov.object" | "dov.shape" => (rgb(33, 46, 99), cream, rgb(137, 208, 251), cream),
+            "dov.mixer" | "dov.vcr" => (silver, carbon, blue, carbon),
+            "dov.keyer" | "dov.chromakey" => (rgb(20, 60, 58), cream, mint, mint),
+            "dov.lfo" => (rgb(234, 171, 48), carbon, rgb(125, 35, 21), carbon),
+            "dov.crt" | "dov.output" => (rgb(42, 44, 44), cream, mint, cream),
+            _ => match desc.category {
+                Category::Source => (rgb(233, 224, 197), carbon, scarlet, scarlet),
+                Category::Process => (rgb(28, 37, 38), cream, mint, cream),
+                Category::Color => (
+                    rgb(47, 28, 48),
+                    rgb(255, 224, 223),
+                    rgb(255, 122, 164),
+                    rgb(241, 133, 159),
+                ),
+                Category::Space => (rgb(27, 34, 45), cream, rgb(127, 196, 250), orange),
+                Category::Glitch => (rgb(32, 27, 49), cream, rgb(191, 151, 255), rgb(198, 238, 80)),
+                Category::Analog => (rgb(212, 215, 192), carbon, rgb(15, 98, 79), carbon),
+                Category::Control => (rgb(40, 40, 40), cream, rgb(255, 201, 59), cream),
+                Category::Io => (rgb(46, 50, 55), LABEL, mint, carbon),
+            },
+        }
+    };
+    Finish {
+        face,
+        ink,
+        accent,
+        cap,
+    }
+}
+
 /// Light from above, interpolated across the face by the GPU.
 fn gradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
     let mut mesh = Mesh::default();
@@ -499,10 +554,99 @@ fn legend(painter: &Painter, at: Pos2, text: &str, width: f32, sizes: &[f32], co
     }
 }
 
-/// Draws a module's panel: its art if it has some (`art` is the art's
-/// texture), otherwise the plain panel with a category stripe. A stand-in
-/// for a module that isn't installed (`missing`) is outlined in red and named
-/// by its id.
+fn screw(p: &Painter, center: Pos2, backslash: bool) {
+    let slot = vec2(2.3, if backslash { 2.3 } else { -2.3 });
+    p.circle(center, 4.3, Color32::from_gray(140), (1.0, RECESS));
+    p.circle_stroke(center - vec2(0.0, 0.5), 3.1, (0.85, Color32::from_gray(204)));
+    p.line_segment([center - slot, center + slot], (1.65, RECESS));
+}
+
+/// A short printed trace on either side of a wide nameplate.
+fn traces(p: &Painter, header: Rect, name: &str, color: Color32) {
+    let clearance = name.chars().count() as f32 * 5.5 + 12.0;
+    let span = header.width() * 0.5 - clearance - 20.0;
+    if span < 12.0 {
+        return;
+    }
+    for side in [-1.0, 1.0] {
+        let end = header.center() + vec2(side * clearance, 0.0);
+        let start = end + vec2(side * span, 0.0);
+        for i in [-1.0, 0.0, 1.0] {
+            let offset = vec2(0.0, 3.4 * i);
+            let mid = start.lerp(end, 0.5);
+            p.add(Shape::line(
+                vec![
+                    start + offset,
+                    mid + offset,
+                    mid + offset * 1.8 - vec2(side * 4.0, 0.0),
+                    end + offset * 1.8,
+                ],
+                Stroke::new(1.25, color),
+            ));
+        }
+    }
+}
+
+/// Never print over custom artwork or into a control's cell.
+fn faceplate(p: &Painter, rect: Rect, desc: &ModuleDesc, layout: &PanelLayout, paint: Finish) {
+    let top = paint.face.lerp_to_gamma(Color32::WHITE, 0.045);
+    gradient(p, rect, top, paint.face.lerp_to_gamma(Color32::BLACK, 0.07));
+    p.rect_stroke(
+        rect.shrink(1.0),
+        0.0,
+        (1.0, Color32::from_white_alpha(40)),
+        StrokeKind::Inside,
+    );
+    p.rect_stroke(rect, 0.0, (1.4, RECESS), StrokeKind::Inside);
+
+    let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_H));
+    if rect.width() >= 2.0 * CELL_W {
+        screw(p, rect.left_top() + vec2(9.5, 10.5), false);
+        screw(p, rect.right_top() + vec2(-9.5, 10.5), true);
+        traces(p, header, desc.name, paint.accent);
+    }
+    let start = rect.top() + layout.height;
+    let foot = Rect::from_min_max(
+        pos2(rect.left() + 8.0, start),
+        rect.right_bottom() - vec2(8.0, 10.0),
+    );
+    if foot.height() >= 14.0 && p.clip_rect().intersects(foot) {
+        crate::silkscreen::draw(p, foot, desc, paint.ink, paint.accent);
+    }
+    // The horizontal gratings flare into the screen printed on wide modules.
+    if let Some(screen) = layout.screen {
+        let screen = screen.translate(rect.min.to_vec2());
+        let reach = ((rect.width() - screen.width()) * 0.5 - 18.0).min(92.0);
+        if reach > 30.0 {
+            for side in [-1.0, 1.0] {
+                let edge = screen.center() + vec2(side * (screen.width() * 0.5 + 7.0), 0.0);
+                for band in -4_i32..=4 {
+                    let t = band as f32 / 4.0;
+                    let start = edge + vec2(0.0, t * screen.height() * 0.44);
+                    let end = edge + vec2(side * reach * (1.0 - t.abs() * 0.65), t * 10.0);
+                    let color = if band == 0 { paint.ink } else { paint.accent };
+                    p.line_segment([start, end], (1.8, color));
+                }
+            }
+        }
+    }
+    // Silk around paired CV sockets and their trim pots. This is printed
+    // behind the hardware so it doesn't mask the jack type or plug.
+    let print = paint.face.lerp_to_gamma(paint.ink, 0.36);
+    for element in &layout.elements {
+        if matches!(element.element, Element::Cv { .. }) {
+            let center = rect.min + element.cell.center().to_vec2() + vec2(0.0, -7.0);
+            p.rect_stroke(
+                Rect::from_center_size(center, vec2(54.0, 29.5)),
+                15.0,
+                (1.1, print),
+                StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+/// Draw custom artwork when available. Missing modules keep a warning and ID.
 pub fn draw_panel(
     painter: &Painter,
     rect: Rect,
@@ -525,44 +669,18 @@ pub fn draw_panel(
     let warning = theme::RED;
     let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_H));
     let screws = art.is_none() && !missing && rect.width() >= CELL_W * 2.0;
+    let paint = finish(desc, layout.art.is_some() || missing);
     match art {
         Some(texture) => {
             let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
             painter.image(texture, rect, uv, Color32::WHITE);
         }
-        None => {
-            let color = if missing {
-                warning
-            } else {
-                category_color(desc.category)
-            };
-            gradient(
-                painter,
-                rect,
-                Color32::from_rgb(47, 51, 58),
-                Color32::from_rgb(33, 36, 42),
-            );
-            painter.rect_filled(header, 0.0, RECESS.lerp_to_gamma(color, 0.18));
-            painter.rect_filled(Rect::from_min_size(rect.min, vec2(rect.width(), 4.0)), 0.0, color);
-            painter.hline(header.x_range(), header.bottom(), (1.0, RECESS));
-            painter.rect_stroke(
-                rect.shrink(1.0),
-                0.0,
-                (1.0, Color32::from_white_alpha(22)),
-                StrokeKind::Inside,
-            );
-            painter.rect_stroke(rect, 0.0, (1.0, RECESS), StrokeKind::Inside);
-            if screws {
-                for x in [rect.left() + 10.0, rect.right() - 10.0] {
-                    let head = pos2(x, header.center().y + 2.0);
-                    let slot = vec2(1.8, -1.8);
-                    painter.circle(head, 3.5, Color32::from_rgb(77, 82, 89), (1.0, RECESS));
-                    painter.line_segment([head - slot, head + slot], (1.2, RECESS));
-                }
-            }
+        None if missing || layout.art.is_some() => {
+            painter.rect_filled(rect, 0.0, theme::RAISED);
         }
+        None => faceplate(painter, rect, desc, layout, paint),
     }
-    let title_at = header.center() + vec2(0.0, 2.0);
+    let title_at = header.center();
     let room = rect.width() - if screws { 32.0 } else { 6.0 };
     let line = vec2(0.0, 6.0);
     if missing {
@@ -583,7 +701,7 @@ pub fn draw_panel(
             && let Some((top, bottom)) = title.split_once(' ')
         {
             for (at, text) in [(title_at - line, top), (title_at + line, bottom)] {
-                legend(painter, at, text, room, &[11.5, 10.0, 9.0], theme::TEXT);
+                legend(painter, at, text, room, &[11.5, 10.0, 9.0], paint.ink);
             }
         } else {
             legend(
@@ -591,14 +709,14 @@ pub fn draw_panel(
                 title_at,
                 &title,
                 room,
-                &[16.0, 14.0, 12.0, 11.0, 10.0],
-                theme::TEXT,
+                &[17.0, 15.0, 13.0, 11.0, 10.0],
+                paint.ink,
             );
         }
     }
     if let Some(b) = layout.output_box {
         let sockets = b.translate(rect.min.to_vec2()).shrink2(vec2(1.0, 0.0));
-        painter.rect_filled(sockets, 4.0, RECESS);
+        painter.rect_filled(sockets, 3.0, RECESS);
         painter.rect_stroke(
             sockets,
             4.0,
@@ -632,70 +750,89 @@ pub fn draw_knob(
     r: f32,
     norm: f32,
     bipolar: bool,
-    accent: Color32,
+    paint: Finish,
     hot: bool,
 ) {
     if !painter.clip_rect().expand(r + 10.0).contains(center) {
         return;
     }
-    // Seven index marks on full-size dials. The CV trim pots sit too
-    // close to their jacks for a second scale.
-    if r == KNOB_R {
-        for step in -3..=3 {
-            let d = dir(step as f32 * KNOB_SWEEP / 3.0);
-            let ink = if step == 0 && bipolar {
-                LABEL
-            } else {
-                Color32::from_gray(132)
-            };
-            painter.line_segment([center + d * (r + 7.0), center + d * (r + 9.0)], (1.3, ink));
+    let full = r == KNOB_R;
+    let a = (2.0 * norm - 1.0) * KNOB_SWEEP;
+    if full {
+        // Printed scale with longer stops, and a dot at twelve on bipolar controls.
+        for i in -5_i32..=5 {
+            let d = dir(i as f32 * KNOB_SWEEP / 5.0);
+            let end = if i % 5 == 0 { 24.0 } else { 22.0 };
+            painter.line_segment([center + d * 19.0, center + d * end], (1.35, paint.ink));
         }
+        if bipolar {
+            painter.circle_filled(center - vec2(0.0, 21.0), 2.0, paint.accent);
+        }
+        let from = if bipolar { 0.0 } else { -KNOB_SWEEP };
+        arc(painter, center, r + 3.5, from, a, Stroke::new(2.4, paint.accent));
     }
-    let a = -KNOB_SWEEP + norm * 2.0 * KNOB_SWEEP;
-    arc(
-        painter,
+    let offset = vec2(0.6, 1.9);
+    painter.circle_filled(center + offset, r + 1.5, Color32::from_black_alpha(100));
+    painter.circle(
         center,
-        r + 4.0,
-        -KNOB_SWEEP,
-        KNOB_SWEEP,
-        Stroke::new(3.5, RECESS),
+        r,
+        Color32::from_gray(39),
+        (1.35, if hot { paint.accent } else { RECESS }),
     );
-    let from = if bipolar { 0.0 } else { -KNOB_SWEEP };
-    arc(painter, center, r + 4.0, from, a, Stroke::new(3.0, accent));
-
-    // A dark skirt and a bevel catching the light along its upper edge.
-    let rim = if hot {
-        accent
-    } else {
-        Color32::from_rgb(118, 124, 133)
-    };
-    let face = if hot {
-        Color32::from_rgb(82, 87, 96)
-    } else {
-        Color32::from_rgb(60, 65, 74)
-    };
-    painter.circle_filled(center + vec2(0.0, 1.5), r + 1.0, RECESS);
-    painter.circle(center, r, rim, (1.0, RECESS));
-    painter.circle_filled(center + vec2(0.0, 0.7), r - 1.4, face);
+    if full {
+        // A fluted black skirt and inset cap. The CV trimmers stay black.
+        for i in 0..12 {
+            let d = dir(i as f32 * std::f32::consts::TAU / 12.0 + a);
+            painter.line_segment(
+                [center + d * 12.2, center + d * 14.3],
+                (1.55, Color32::from_gray(90)),
+            );
+        }
+        let cap = if hot {
+            paint.cap.lerp_to_gamma(Color32::WHITE, 0.18)
+        } else {
+            paint.cap
+        };
+        painter.circle(center, 11.8, cap, (1.0, RECESS));
+        arc(
+            painter,
+            center,
+            10.8,
+            -1.4,
+            1.2,
+            Stroke::new(1.0, Color32::from_white_alpha(90)),
+        );
+    }
     let indicator = dir(a) * r;
+    let bright = full && paint.cap.g() > 120;
+    let line = if bright {
+        RECESS
+    } else {
+        Color32::from_rgb(255, 250, 233)
+    };
     painter.line_segment(
-        [center + indicator * 0.25, center + indicator * 0.92],
-        Stroke::new(2.6, Color32::from_rgb(255, 250, 238)),
+        [center + indicator * 0.16, center + indicator * 0.92],
+        Stroke::new(if full { 3.1 } else { 2.2 }, line),
     );
+    if !full {
+        painter.circle_filled(center + dir(a) * 10.0, 1.65, paint.accent);
+    }
 }
 
 pub fn draw_jack(painter: &Painter, center: Pos2, kind: PortKind, highlight: Option<Color32>) {
     if !painter.clip_rect().expand(JACK_R + 5.0).contains(center) {
         return;
     }
-    painter.circle_filled(center, JACK_R + 1.5, RECESS);
-    painter.circle(
-        center,
-        JACK_R - 1.0,
-        Color32::from_rgb(56, 60, 67),
-        (2.2, kind_color(kind)),
-    );
-    painter.circle(center, 5.5, Color32::from_gray(5), (1.0, Color32::from_gray(114)));
+    let nut = (0..6)
+        .map(|i| center + dir(i as f32 * std::f32::consts::PI / 3.0) * 12.6)
+        .collect();
+    painter.add(Shape::convex_polygon(
+        nut,
+        Color32::from_gray(181),
+        Stroke::new(1.2, RECESS),
+    ));
+    painter.circle(center, 8.7, RECESS, (1.2, Color32::from_gray(83)));
+    painter.circle(center, 7.1, Color32::from_gray(5), (2.2, kind_color(kind)));
     if let Some(c) = highlight {
         painter.circle_stroke(center, JACK_R + 3.0, Stroke::new(2.4, c));
     }
@@ -715,8 +852,15 @@ pub fn draw_led(painter: &Painter, center: Pos2, value: f32) {
     painter.circle(center, 3.5, color, (1.0, RECESS));
 }
 
-pub fn draw_label(painter: &Painter, pos: Pos2, text: &str) {
-    legend(painter, pos, text, CELL_W - 4.0, &[12.5, 11.0, 10.0, 9.0], LABEL);
+pub fn draw_label(painter: &Painter, pos: Pos2, text: &str, ink: Color32) {
+    legend(
+        painter,
+        pos,
+        text,
+        CELL_W - 4.0,
+        &[13.5, 12.0, 11.0, 10.0, 9.0],
+        ink,
+    );
 }
 
 fn switch_body(painter: &Painter, body: Rect, hot: bool) {
@@ -729,7 +873,7 @@ fn switch_body(painter: &Painter, body: Rect, hot: bool) {
     painter.rect(body, 3.0, fill, (1.0, rim), StrokeKind::Inside);
 }
 
-pub fn draw_switch(painter: &Painter, rect: Rect, label: &str, value: &str, hot: bool) {
+pub fn draw_switch(painter: &Painter, rect: Rect, label: &str, value: &str, hot: bool, ink: Color32) {
     if !rect.intersects(painter.clip_rect()) {
         return;
     }
@@ -738,8 +882,8 @@ pub fn draw_switch(painter: &Painter, rect: Rect, label: &str, value: &str, hot:
         pos2(rect.center().x, rect.top() + 7.0),
         label,
         rect.width() - 4.0,
-        &[12.0, 10.0, 9.0],
-        LABEL,
+        &[13.0, 11.0, 10.0, 9.0],
+        ink,
     );
     let body = Rect::from_center_size(
         pos2(rect.center().x, rect.top() + 25.0),
@@ -809,6 +953,26 @@ pub fn draw_cable(painter: &Painter, a: Pos2, b: Pos2, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legends_stay_legible_on_both_ends_of_every_finish() {
+        fn light(c: Color32) -> f32 {
+            let [r, g, b, _] = egui::Rgba::from(c).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        for m in dov_modules::all() {
+            let paint = finish(&m.desc, false);
+            let ink = light(paint.ink);
+            for bg in [
+                paint.face.lerp_to_gamma(Color32::WHITE, 0.045),
+                paint.face.lerp_to_gamma(Color32::BLACK, 0.07),
+            ] {
+                let face = light(bg);
+                let contrast = (ink.max(face) + 0.05) / (ink.min(face) + 0.05);
+                assert!(contrast >= 4.5, "{}: {contrast}", m.desc.id);
+            }
+        }
+    }
 
     #[test]
     fn built_in_panel_titles_fit_in_full() {

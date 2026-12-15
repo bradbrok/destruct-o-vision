@@ -11,6 +11,7 @@ mod movie_editor;
 mod panel;
 mod rack;
 mod rack_view;
+mod silkscreen;
 mod theme;
 mod ui;
 

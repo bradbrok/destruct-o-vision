@@ -207,17 +207,19 @@ impl RackView {
         let pointer = response.hover_pos().or_else(|| response.interact_pointer_pos());
         for m in &rack.modules {
             let r = map * module_rect(m);
-            let tint = panel::category_color(m.ty.desc.category);
+            let paint = panel::finish(&m.ty.desc, panel::layout(&m.ty.desc).art.is_some());
             let hot = pointer.is_some_and(|p| r.contains(p));
             let block = r.shrink(0.8_f32.min(r.width() * 0.1));
             painter.rect_filled(
                 block,
                 1.0,
-                theme::SURFACE.lerp_to_gamma(tint, if hot { 0.9 } else { 0.42 }),
+                paint.face.lerp_to_gamma(paint.ink, if hot { 0.42 } else { 0.10 }),
             );
-            painter.hline(block.x_range(), block.top(), egui::Stroke::new(1.6, tint));
+            painter.hline(block.x_range(), block.top(), egui::Stroke::new(1.6, paint.accent));
             if hot {
-                response.clone().on_hover_text(m.ty.desc.name);
+                response
+                    .clone()
+                    .on_hover_text(format!("{}  ·  Click to focus, drag to pan", m.ty.desc.name));
                 if response.clicked() {
                     self.focus_panel(module_rect(m));
                 }
@@ -452,6 +454,7 @@ impl RackView {
                     response.on_hover_text("Click to set In and Out to the frame and cut splices");
                 }
             }
+            let paint = panel::finish(desc, layout.art.is_some() || m.ty.origin == Origin::Missing);
             for placed in &layout.elements {
                 let cell = placed.cell.translate(at.to_vec2());
                 let ctx = ElementCtx {
@@ -462,6 +465,7 @@ impl RackView {
                     painter: &painter,
                     probe,
                     labels: layout.labels,
+                    paint,
                 };
                 self.element(ui, &ctx, placed, cell, &mut actions, &mut probe_target);
             }
@@ -622,10 +626,14 @@ impl RackView {
         let labels = ctx.labels;
         let label = |painter: &Painter, at: Pos2, text: &str| {
             if labels {
-                panel::draw_label(painter, at, text);
+                let ink = if matches!(placed.element, Element::Output { .. }) {
+                    theme::TEXT
+                } else {
+                    ctx.paint.ink
+                };
+                panel::draw_label(painter, at, text, ink);
             }
         };
-        let accent = panel::category_color(desc.category);
         let inputs = desc.inputs_full();
         match placed.element {
             Element::Text if desc.text.and_then(|t| t.live) == Some(Live::AudioInputs) => {
@@ -679,7 +687,14 @@ impl RackView {
                 }
                 let v = (params.get(param).round().max(0.0) as usize).min(n - 1);
                 let label = if ctx.labels { p.name } else { "" };
-                panel::draw_switch(painter, cell, label, options[v], response.hovered());
+                panel::draw_switch(
+                    painter,
+                    cell,
+                    label,
+                    options[v],
+                    response.hovered(),
+                    ctx.paint.ink,
+                );
                 response.on_hover_text(format!(
                     "{}: {}\nClick: next · right-click: previous",
                     p.name,
@@ -709,7 +724,7 @@ impl RackView {
                     KNOB_R,
                     norm,
                     bipolar,
-                    accent,
+                    ctx.paint,
                     response.hovered() || response.dragged(),
                 );
                 label(painter, pos2(cell.center().x, cell.bottom() - 10.0), p.name);
@@ -762,7 +777,7 @@ impl RackView {
                     ATTEN_R,
                     norm,
                     true,
-                    accent,
+                    ctx.paint,
                     response.hovered() || response.dragged(),
                 );
                 label(
@@ -943,7 +958,7 @@ impl RackView {
         let v = ctx.params.get(param).round().max(0.0) as usize;
         let name = p.option_name(v).unwrap_or_default();
         let label = if ctx.labels { p.name } else { "" };
-        panel::draw_switch(ctx.painter, cell, label, &name, response.hovered());
+        panel::draw_switch(ctx.painter, cell, label, &name, response.hovered(), ctx.paint.ink);
 
         let live = p
             .live
@@ -1085,6 +1100,7 @@ struct ElementCtx<'a> {
     probe: &'a ProbeView,
     /// Draw control labels (full panel art draws its own).
     labels: bool,
+    paint: panel::Finish,
 }
 
 /// What the exact-value editor needs to know about a knob.
