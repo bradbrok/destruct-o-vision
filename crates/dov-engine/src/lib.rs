@@ -77,6 +77,9 @@ pub enum EngineEvent {
     Screens(Vec<(ModuleId, Preview)>),
     /// A recording finished: this many frames were saved to the folder.
     Recorded(PathBuf, u64),
+    /// The recorder is ready. Setup and compiling the patch can take
+    /// appreciable time, so the UI must not start its timer at the request.
+    MovieStarted(std::time::Instant),
     /// A movie was written, or couldn't be.
     MovieSaved(Result<dov_io::Written, String>),
 }

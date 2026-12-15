@@ -41,18 +41,20 @@ pub struct InputDevice {
 /// moment: call it when a list is wanted, not every frame.
 pub fn input_devices() -> Vec<InputDevice> {
     let host = cpal::default_host();
-    let default = host.default_input_device().map(|d| d.to_string());
+    // Device::fmt fails when CoreAudio can't read the device description
+    // (e.g. while unplugging). A failed to_string() would panic on the UI thread.
+    let default = host.default_input_device().and_then(|d| d.description().ok());
     let Ok(devices) = host.input_devices() else {
         return Vec::new();
     };
     devices
-        .map(|d| {
-            let name = d.to_string();
-            InputDevice {
+        .filter_map(|d| {
+            let name = d.description().ok()?.name().to_owned();
+            Some(InputDevice {
                 channels: d.default_input_config().map_or(0, |c| usize::from(c.channels())),
-                default: default.as_ref() == Some(&name),
+                default: default.as_ref().is_some_and(|d| d.name() == name),
                 name,
-            }
+            })
         })
         .collect()
 }
@@ -296,10 +298,10 @@ fn open_stream(
     } else {
         let mut inputs = host.input_devices().map_err(|e| e.to_string())?;
         inputs
-            .find(|d| d.to_string() == device)
+            .find(|d| d.description().is_ok_and(|desc| desc.name() == device))
             .ok_or_else(|| format!("{device} isn't connected"))?
     };
-    let name = dev.to_string();
+    let name = dev.description().map_err(|e| e.to_string())?.name().to_owned();
     let config = dev.default_input_config().map_err(|e| format!("{name}: {e}"))?;
     let ring = Arc::new(Ring::new(usize::from(config.channels()), config.sample_rate()));
 

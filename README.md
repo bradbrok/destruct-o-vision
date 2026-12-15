@@ -62,7 +62,7 @@ The VCR has a tape memory: the first time you stop or spool the deck, it starts 
 
 ![The showcase patch in the rack: 19 modules and 23 cables over three rows, with live pictures on the TV and Output panels](media/rack.jpg)
 
-Built-in demo patches (also on the File menu):
+Built-in demo patches (also under **File › Demo patches**):
 - `--demo showcase` (the default)
 - `--demo feedback`
 - `--demo analog`
@@ -74,15 +74,16 @@ Built-in demo patches (also on the File menu):
 - `--demo tv:vcr,cable`, a minimal Encoder → stages → TV chain
 
 **In the rack:**
-- **Add a module:** right-click empty rack space.
-- **Patch:** drag from one jack to another.
-- **Re-patch:** drag a plugged input to pick its cable back up.
-- **Disconnect or delete:** right-click a jack or a panel.
-- **Probe:** hover a jack to see its signal.
-- **Zoom:** Cmd+scroll or pinch.
+- **Find a module.** Click **+ Module** or press Tab or Cmd+K. Search by name, ID or description, then use the arrow keys and Enter. Double-click an empty rail to add at that spot. Right-click still opens the category menus.
+- **Patch.** Drag between jacks. Compatible jacks light up. Drag a plugged input to move its cable, drop on empty space to disconnect, or press Esc to cancel. One Undo restores both connections if you replace a cable.
+- **Trace a signal.** Hover a jack to highlight its cables and inspect video or control levels. Press C to dim the other cables while adjusting knobs.
+- **Navigate.** Double-click a module title or click its block in the rack overview to focus it. Drag in the overview to pan. Pinch or Cmd+scroll to zoom, click the percentage for 100%, and press F to fit the patch.
+- **Edit.** Hover a module and press Cmd+D to duplicate or Delete to remove. Right-click a jack or panel for more options.
+- **Monitor.** Press M to toggle the sidebar. Click the output preview to bring the output window forward. **REC** starts an H.264 movie, and **STILL** saves a still and the rack view.
+- **Shortcuts.** Press F1 for the full list. Use Ctrl in place of Cmd on other platforms.
 - **Exact values:** right-click a knob to type one, such as 120 BPM or 3.58 MHz.
 
-Patches are saved to `patches/*.dov` in the folder you started the app from. The packaged app keeps patches and captures in `~/Documents/Destruct-O-Vision`. Undo works with Cmd+Z.
+Patches are saved to `patches/*.dov` in the folder you started the app from. The packaged app keeps patches and captures in `~/Documents/Destruct-O-Vision`. Use Cmd+S to save and Cmd+Shift+S to save a copy. The rack asks before discarding unsaved changes. Cmd+Z undoes the last edit and Cmd+Shift+Z redoes it.
 
 ## Download
 
@@ -118,7 +119,7 @@ cargo test
 
 To build the Mac app and a DMG in `dist/`, run `scripts/package-macos.sh`. Set `UNIVERSAL=1` for Apple silicon and Intel together. The script's header lists the variables for signing and notarizing.
 
-In the output window, **F** toggles fullscreen and **Esc** leaves it. **Snapshot** in the rack window saves the frame and the UI to `captures/`. **Output › Record movie** (Cmd+R) records the output window as it shows, CRT and all, to a movie in `captures/` while you play: H.264 for a small MP4 that plays anywhere, or ProRes to keep every scan line for editing. Cmd+R again stops it.
+In the output window, **F** toggles fullscreen and **Esc** leaves it. **STILL** in the rack window saves the frame and the UI to `captures/`. **Output › Record movie** (Cmd+R) records the output window as it shows, CRT and all, to a movie in `captures/` while you play: H.264 for a small MP4 that plays anywhere, or ProRes to keep every scan line for editing. Cmd+R again stops it.
 
 ## Layout
 

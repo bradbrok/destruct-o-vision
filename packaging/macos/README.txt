@@ -5,10 +5,12 @@ INSTALL
 Drag Destruct-O-Vision into Applications.
 
 GETTING STARTED
-The demos on the File menu (Showcase, Feedback, Analog, Delay & key, 3D &
-text, Glitch, Camera and Audio) are good starting points. Right-click empty
-rack space to add modules, and drag from jack to jack to patch. Your patches,
-snapshots and modules live in Documents/Destruct-O-Vision.
+Open File > Demo patches to try a patch. Press Tab to search for a module
+and Enter to add it. Double-click an empty rail to add at that spot.
+Drag between jacks to patch. Hover a jack to trace its cables. Press C
+to dim cables, M to hide or show the sidebar, and F1 for shortcuts.
+Double-click a module title to focus it. Press F to fit the whole rack.
+Your patches, snapshots and modules live in Documents/Destruct-O-Vision.
 
 SOUND AND MIDI
 Audio In asks for microphone access the first time; click its top row to

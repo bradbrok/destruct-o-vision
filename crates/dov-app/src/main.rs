@@ -5,11 +5,14 @@ mod art;
 mod cli;
 mod demo;
 mod dialog;
+mod library;
 mod modules;
 mod movie_editor;
 mod panel;
 mod rack;
 mod rack_view;
+mod silkscreen;
+mod theme;
 mod ui;
 
 /// Held by tests that replace the app's global registries (module types
@@ -38,7 +41,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::rack::Rack;
 use crate::rack_view::ProbeView;
-use crate::ui::{AppUi, PATCH_EXT, UiAction};
+use crate::ui::{AppUi, MovieState, UiAction};
 
 /// How often a hidden rack window checks whether it became visible.
 const OCCLUDED_PROBE: Duration = Duration::from_millis(250);
@@ -280,10 +283,9 @@ struct AppState {
     modules: modules::UserModules,
     /// A `--record` run has finished: quit.
     recorded: bool,
-    /// The movie being recorded, and since when.
-    movie: Option<(PathBuf, Instant)>,
-    /// A `--movie` run: whether it has started and been stopped.
-    scripted_movie: (bool, bool),
+    movie: MovieState,
+    /// Quit after this recording finishes, even if the writer fails.
+    scripted_movie: bool,
     /// Where the tempo comes from (the engine follows), and the tempo last
     /// sent it.
     sync: TempoSync,
@@ -303,6 +305,7 @@ impl AppState {
             event_loop.create_window(
                 Window::default_attributes()
                     .with_title("Destruct-O-Vision")
+                    .with_min_inner_size(LogicalSize::new(720.0, 480.0))
                     .with_inner_size(LogicalSize::new(1440.0, 900.0)),
             )?,
         );
@@ -335,6 +338,7 @@ impl AppState {
         let output_config = surface_config(&output_surface, &adapter, output_window.inner_size());
 
         let egui_ctx = egui::Context::default();
+        theme::install(&egui_ctx);
         let egui_state = egui_winit::State::new(
             egui_ctx,
             egui::ViewportId::ROOT,
@@ -411,8 +415,8 @@ impl AppState {
             snapshot_taken: false,
             quitting: false,
             ui_snapshot: None,
-            movie: None,
-            scripted_movie: (false, false),
+            movie: MovieState::Idle,
+            scripted_movie: false,
             sync: TempoSync::Internal,
             sent_tempo: None,
             ui_captures: Vec::new(),
@@ -453,6 +457,7 @@ impl AppState {
                 seconds: f64::from(seconds),
             });
         }
+        state.rack_window.window.focus_window();
         Ok(state)
     }
 
@@ -544,6 +549,10 @@ impl AppState {
         // would loop forever. The redraw itself schedules the next one.
         let wants_repaint = response.repaint && !matches!(event, WindowEvent::RedrawRequested);
         match event {
+            WindowEvent::CloseRequested if self.rack.modified => {
+                self.ui.pending = Some(UiAction::Quit);
+                self.rack_window.window.request_redraw();
+            }
             WindowEvent::CloseRequested => self.quit(event_loop),
             WindowEvent::Resized(size) => {
                 self.rack_window.config.width = size.width.max(1);
@@ -554,7 +563,7 @@ impl AppState {
             }
             WindowEvent::RedrawRequested => {
                 self.run_scripted(event_loop, options);
-                self.redraw_rack();
+                self.redraw_rack(event_loop);
             }
             WindowEvent::Occluded(occluded) => {
                 self.rack_window.occluded = occluded;
@@ -577,16 +586,13 @@ impl AppState {
             self.apply(UiAction::Snapshot);
         }
         if let Some(seconds) = options.movie {
-            match self.scripted_movie {
-                (false, _) => {
-                    self.scripted_movie.0 = true;
-                    self.apply(UiAction::StartMovie(dov_io::Codec::H264));
-                }
-                (true, false) if elapsed >= seconds => {
-                    self.scripted_movie.1 = true;
-                    self.apply(UiAction::StopMovie);
-                }
-                _ => {}
+            if !self.scripted_movie {
+                self.scripted_movie = true;
+                self.apply(UiAction::StartMovie(dov_io::Codec::H264));
+            } else if let MovieState::Recording(since) = self.movie
+                && since.elapsed().as_secs_f32() >= seconds
+            {
+                self.apply(UiAction::StopMovie);
             }
         }
         if self.recorded || options.quit_after.is_some_and(|t| elapsed >= t) {
@@ -689,7 +695,12 @@ impl AppState {
 
     fn apply(&mut self, action: UiAction) {
         match action {
-            UiAction::SetRaster(std) => self.engine.send(Command::SetRaster(std)),
+            UiAction::SetRaster(std) => {
+                if self.engine.stats().raster != std {
+                    self.rack.modified = true;
+                    self.engine.send(Command::SetRaster(std));
+                }
+            }
             UiAction::ShowOutput => {
                 self.output.shown = true;
                 self.output.window.set_visible(true);
@@ -697,6 +708,7 @@ impl AppState {
                 self.sync_output_visibility();
             }
             UiAction::Fullscreen(index) => {
+                self.apply(UiAction::ShowOutput);
                 let monitor = self.output.window.available_monitors().nth(index);
                 self.output
                     .window
@@ -713,19 +725,16 @@ impl AppState {
                 self.ui_snapshot = Some(dir.join(format!("dov-{ms}-ui.png")));
             }
             UiAction::StartMovie(codec) => {
-                if self.movie.is_none() {
+                if matches!(self.movie, MovieState::Idle) {
                     let ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| d.as_millis());
                     let path = ui::data_dir()
                         .join("captures")
                         .join(format!("dov-{ms}.{}", codec.extension()));
-                    self.engine.send(Command::StartMovie {
-                        path: path.clone(),
-                        codec,
-                    });
-                    self.set_status(format!("Recording to {}", path.display()));
-                    self.movie = Some((path, Instant::now()));
+                    self.set_status(format!("Preparing movie in {}", path.display()));
+                    self.movie = MovieState::Starting;
+                    self.engine.send(Command::StartMovie { path, codec });
                 }
             }
             UiAction::SetTempo(bpm) => {
@@ -753,7 +762,8 @@ impl AppState {
                 self.set_status(message);
             }
             UiAction::StopMovie => {
-                if self.movie.is_some() {
+                if matches!(self.movie, MovieState::Starting | MovieState::Recording(_)) {
+                    self.movie = MovieState::Finishing;
                     self.engine.send(Command::StopMovie);
                     self.set_status("Finishing the movie…");
                 }
@@ -802,7 +812,7 @@ impl AppState {
                         self.modules.reload();
                         self.modules_changed();
                         self.set_status(format!(
-                            "Created {}: edit it and save, and the module reloads (Add > Processors)",
+                            "Created {}. Edit and save to reload it in the module library.",
                             path.display()
                         ));
                     }
@@ -834,10 +844,8 @@ impl AppState {
                 Some(path) => self.save(path),
                 None => self.ui.save_as = Some(ui::patch_name(&self.rack)),
             },
-            UiAction::SaveAs(name) => {
-                let file = Path::new(&name).with_extension(PATCH_EXT);
-                self.save(ui::patch_dir().join(file));
-            }
+            UiAction::SaveAs(path) => self.save(path),
+            UiAction::Quit => unreachable!("handled in the window event loop"),
             UiAction::ChooseMovie(id) => self.choose_movie(id),
         }
     }
@@ -854,7 +862,7 @@ impl AppState {
         }
     }
 
-    fn redraw_rack(&mut self) {
+    fn redraw_rack(&mut self, event_loop: &ActiveEventLoop) {
         let frame_start = Instant::now();
         self.ui_frames.tick(frame_start);
         if !self.ui_captures.is_empty() {
@@ -864,8 +872,15 @@ impl AppState {
 
         while let Some(event) = self.engine.try_event() {
             match event {
+                EngineEvent::MovieStarted(since) => {
+                    // A stop may have been requested while the writer was starting.
+                    if matches!(self.movie, MovieState::Starting) {
+                        self.movie = MovieState::Recording(since);
+                        self.set_status("Recording movie");
+                    }
+                }
                 EngineEvent::MovieSaved(saved) => {
-                    self.movie = None;
+                    self.movie = MovieState::Idle;
                     match saved {
                         Ok(w) => {
                             let dropped = match w.dropped {
@@ -880,7 +895,7 @@ impl AppState {
                         }
                         Err(e) => self.set_status(format!("Couldn't record the movie: {e}")),
                     }
-                    if self.scripted_movie.1 {
+                    if self.scripted_movie {
                         self.recorded = true;
                     }
                 }
@@ -973,7 +988,7 @@ impl AppState {
             output_shown: self.output.shown,
             ui_frames: self.ui_frames.summary(),
             status: self.status.as_ref().map(|(s, _)| s.as_str()),
-            movie: self.movie.as_ref().map(|(_, since)| since.elapsed()),
+            movie: self.movie,
             modules: ui::ModulesView {
                 dir: &self.modules.dir,
                 count: self.modules.count(),
@@ -990,6 +1005,10 @@ impl AppState {
         });
         drop(frame);
         for action in actions {
+            if matches!(action, UiAction::Quit) {
+                self.quit(event_loop);
+                return;
+            }
             self.apply(action);
         }
         self.sync_engine();

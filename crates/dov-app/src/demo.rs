@@ -49,6 +49,7 @@ pub fn demo() -> Rack {
     ] {
         rack.connect(addr(from, out), addr(to, inp), None);
     }
+    rack.demo_name = Some("Feedback");
     rack.clear_history();
     rack
 }
@@ -95,6 +96,7 @@ pub fn camera() -> Rack {
     ] {
         rack.connect(addr(from, out), addr(to, inp), None);
     }
+    rack.demo_name = Some("Camera");
     rack.clear_history();
     rack
 }
@@ -155,6 +157,7 @@ pub fn audio() -> Rack {
     ] {
         rack.connect(addr(from, out), addr(to, inp), None);
     }
+    rack.demo_name = Some("Audio");
     rack.clear_history();
     rack
 }
@@ -210,6 +213,7 @@ pub fn analog() -> Rack {
     ] {
         rack.connect(addr(from, out), addr(to, inp), None);
     }
+    rack.demo_name = Some("Analog");
     rack.clear_history();
     rack
 }
@@ -246,6 +250,7 @@ pub fn tv(stages: &[&str]) -> Rack {
         rack.connect(addr(prev, "out"), addr(stage, "sig"), None);
         prev = stage;
     }
+    rack.demo_name = Some("TV");
     rack.clear_history();
     rack
 }
@@ -313,6 +318,7 @@ pub fn time() -> Rack {
     ] {
         rack.connect(addr(from, out), addr(to, inp), None);
     }
+    rack.demo_name = Some("Delay & key");
     rack.clear_history();
     rack
 }
@@ -374,6 +380,7 @@ pub fn lab() -> Rack {
     ] {
         rack.connect(addr(from, out), addr(to, inp), None);
     }
+    rack.demo_name = Some("3D & text");
     rack.clear_history();
     rack
 }
@@ -507,6 +514,7 @@ pub fn showcase() -> Rack {
     ] {
         rack.connect(addr(from, out), addr(to, inp), None);
     }
+    rack.demo_name = Some("Showcase");
     rack.clear_history();
     rack
 }
@@ -558,6 +566,7 @@ pub fn glitch() -> Rack {
     ] {
         rack.connect(addr(from, out), addr(to, inp), None);
     }
+    rack.demo_name = Some("Glitch");
     rack.clear_history();
     rack
 }
