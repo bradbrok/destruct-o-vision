@@ -206,16 +206,31 @@ pub fn composite_shader(parts: &[&str]) -> String {
     s
 }
 
-/// The passes of an XY display (`Kernel::Vector`).
-pub const VECTOR_BEAM: &str = include_str!("shaders/vector_beam.wgsl");
-pub const VECTOR_GLOW: &str = include_str!("shaders/vector_glow.wgsl");
+// The two beam instruments share charge deposition, display buffers and
+// phosphors. The XY display takes audio points, the scan processor a raster.
+pub const VECTOR_BEAM: &str = concat!(
+    include_str!("shaders/vector_common.wgsl"),
+    include_str!("shaders/beam_deposit.wgsl"),
+    include_str!("shaders/vector_beam.wgsl"),
+);
+pub const VECTOR_GLOW: &str = concat!(
+    include_str!("shaders/vector_common.wgsl"),
+    include_str!("shaders/beam_screen.wgsl"),
+    include_str!("shaders/vector_glow.wgsl"),
+);
+pub const SCAN_BEAM: &str = concat!(
+    include_str!("shaders/scan_common.wgsl"),
+    include_str!("shaders/beam_deposit.wgsl"),
+    include_str!("shaders/scan_beam.wgsl"),
+);
+pub const SCAN_GLOW: &str = concat!(
+    include_str!("shaders/scan_common.wgsl"),
+    include_str!("shaders/beam_screen.wgsl"),
+    include_str!("shaders/scan_glow.wgsl"),
+);
 
-/// A pass of an XY display: the preludes followed by `part`.
-pub fn vector_shader(part: &str) -> String {
-    format!(
-        "{PRELUDE}{STD_LIB}{}{part}",
-        include_str!("shaders/vector_common.wgsl")
-    )
+pub fn beam_shader(part: &str) -> String {
+    format!("{PRELUDE}{STD_LIB}{part}")
 }
 
 /// The pass behind [`Kernel::Camera`] and [`Kernel::Picture`]: a frame
@@ -247,6 +262,13 @@ mod tests {
                     validate(m.desc.id, &shader);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn beam_shaders_validate() {
+        for pass in [VECTOR_BEAM, VECTOR_GLOW, SCAN_BEAM, SCAN_GLOW] {
+            validate("beam", &beam_shader(pass));
         }
     }
 

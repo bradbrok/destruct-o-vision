@@ -12,6 +12,12 @@ to dim cables, M to hide or show the sidebar, and F1 for shortcuts.
 Double-click a module title to focus it. Press F to fit the whole rack.
 Your patches, snapshots and modules live in Documents/Destruct-O-Vision.
 
+SCAN PROCESSOR
+Try File > Demo patches > Scan Processor. Stop Hill's Rate at zero and
+turn Relief through zero to invert the terrain. Patch Contour's Bands to
+Z to blank alternate levels. For stronger deflection, try Wobbulator and
+sweep Yoke's Coil freq with Ringing turned up.
+
 SOUND AND MIDI
 Audio In asks for microphone access the first time; click its top row to
 pick any input and channel. MIDI Notes and MIDI CC listen to every MIDI

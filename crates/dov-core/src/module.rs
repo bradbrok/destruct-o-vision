@@ -264,6 +264,9 @@ pub enum Kernel {
     Picture,
     /// A composite-domain stage implemented by the engine.
     Composite(CompositeOp),
+    /// Video-driven beam deflection and an integrating phosphor. Unlike
+    /// a texture warp, several parts of a scan can land on the same spot.
+    Scan,
     /// An XY display: a beam drawn through the points the module's
     /// behavior supplies each field, on a phosphor that holds what it drew.
     Vector,

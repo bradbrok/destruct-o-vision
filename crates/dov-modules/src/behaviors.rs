@@ -67,6 +67,17 @@ pub fn choice_value(desc: &ModuleDesc, slots: &[f32], inputs: &[f32], i: usize) 
 const VCO_HZ: usize = 7;
 const VCO_DIV: usize = 8;
 
+/// Integrate Hill's rate so stopping and reversing it preserve the terrain.
+#[derive(Default)]
+pub(crate) struct Hill(PhaseAcc);
+
+impl Behavior for Hill {
+    fn field(&mut self, ctx: &FieldCtx, io: &mut FieldIo) {
+        self.0.advance(f64::from(io.param(2)), ctx.elapsed_seconds());
+        io.extra[0][0] = self.0.get() as f32;
+    }
+}
+
 /// Raster-locked oscillator: keeps phase in f64 and hands the shader the
 /// fractional per-line and per-sample increments (see `dov_core::phase`).
 #[derive(Default)]

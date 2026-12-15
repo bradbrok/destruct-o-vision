@@ -457,6 +457,10 @@ pub fn finish(desc: &ModuleDesc, custom_art: bool) -> Finish {
             "dov.mixer" | "dov.vcr" => (silver, carbon, blue, carbon),
             "dov.keyer" | "dov.chromakey" => (rgb(20, 60, 58), cream, mint, mint),
             "dov.lfo" => (rgb(234, 171, 48), carbon, rgb(125, 35, 21), carbon),
+            "dov.hill" => (rgb(199, 215, 172), carbon, rgb(31, 74, 52), carbon),
+            "dov.contour" => (rgb(24, 58, 55), cream, mint, cream),
+            "dov.yoke" => (rgb(215, 125, 78), carbon, rgb(80, 27, 16), carbon),
+            "dov.scan" => (rgb(40, 33, 44), cream, orange, orange),
             "dov.crt" | "dov.output" => (rgb(42, 44, 44), cream, mint, cream),
             _ => match desc.category {
                 Category::Source => (rgb(233, 224, 197), carbon, scarlet, scarlet),
@@ -620,6 +624,18 @@ fn faceplate(p: &Painter, rect: Rect, desc: &ModuleDesc, layout: &PanelLayout, p
         if reach > 30.0 {
             for side in [-1.0, 1.0] {
                 let edge = screen.center() + vec2(side * (screen.width() * 0.5 + 7.0), 0.0);
+                if desc.id == "dov.scan" {
+                    // A little sweep diagram etched on each side of the tube.
+                    let size = vec2(reach * 1.32, screen.height() * 0.78);
+                    let center = edge + vec2(side * size.x * 0.5, 0.0);
+                    crate::silkscreen::raster(
+                        p,
+                        Rect::from_center_size(center, size),
+                        paint.ink,
+                        paint.accent,
+                    );
+                    continue;
+                }
                 for band in -4_i32..=4 {
                     let t = band as f32 / 4.0;
                     let start = edge + vec2(0.0, t * screen.height() * 0.44);
