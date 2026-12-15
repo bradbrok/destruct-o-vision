@@ -4,37 +4,34 @@
 
 use std::path::Path;
 
-use dov_core::{Category, ModuleId, ParamBank, Patch};
+use dov_core::{ModuleId, ParamBank, Patch};
 use dov_modules::{Timeline, loop_frames, splice_starts};
 use egui::{
-    Align2, Color32, FontId, Id, Key, Modifiers, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2,
-    vec2,
+    Align2, Button, Color32, CursorIcon, FontId, Id, Key, Modifiers, Painter, Pos2, Rect, RichText, Sense,
+    Shape, Stroke, Ui, pos2, vec2,
 };
 
-use crate::panel;
 use crate::rack::Rack;
-use crate::rack_view::ProbeView;
+use crate::rack_view::{ProbeView, fit};
+use crate::theme::{ACCENT, BG, MUTED, RAISED, RED as PLAYHEAD, SURFACE, TEXT, primary};
 
-/// Size of the picture in the editor.
-const PREVIEW: Vec2 = vec2(480.0, 360.0);
 /// The timeline's parts, top to bottom: splice numbers, the track, the ruler.
-const LANE_H: f32 = 16.0;
-const TRACK_H: f32 = 34.0;
-const RULER_H: f32 = 20.0;
+const LANE_H: f32 = 21.0;
+const TRACK_H: f32 = 38.0;
+const RULER_H: f32 = 22.0;
 /// How near the pointer has to be to pick up a mark, in points.
 const GRAB: f32 = 6.0;
 /// The fewest frames the timeline zooms in to.
 const MIN_SPAN: f64 = 12.0;
 /// Ruler labels at least this far apart, in points.
-const LABEL_GAP: f64 = 64.0;
-
-const MARK: Color32 = Color32::from_rgb(255, 200, 120);
-const PLAYHEAD: Color32 = Color32::from_rgb(235, 87, 87);
+const LABEL_GAP: f64 = 76.0;
 
 pub struct MovieEditor {
     pub id: ModuleId,
     /// Where it first opens.
     at: Pos2,
+    /// Keep a held frame and zoom local to the movie being edited.
+    path: String,
     /// The frames the timeline shows: the first, and how many. None shows
     /// the whole movie.
     view: Option<(f64, f64)>,
@@ -203,6 +200,29 @@ impl Scale {
     fn frames_per_point(&self) -> f64 {
         self.span / f64::from(self.rect.width())
     }
+
+    /// In and Out take priority over a splice at the same position. The
+    /// lane above the track still lets you grab that splice independently.
+    fn mark_at(&self, reel: &Reel, p: Pos2) -> Option<(Grab, u32)> {
+        let y = p.y - self.rect.top();
+        if y > LANE_H + TRACK_H {
+            return None;
+        }
+        let (first, end) = reel.in_out(reel.splice);
+        let trim = [(Grab::In, first), (Grab::Out, end)];
+        let splices = reel
+            .starts
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(k, &f)| (Grab::Splice(k), f));
+        let distance = |f| (self.x(f64::from(f)) - p.x).abs();
+        trim.into_iter()
+            .filter(|_| y >= LANE_H)
+            .chain(splices)
+            .filter(|&(_, f)| distance(f) <= GRAB)
+            .min_by(|&(_, a), &(_, b)| distance(a).total_cmp(&distance(b)))
+    }
 }
 
 /// Takes one undo step for edits made this frame.
@@ -212,12 +232,59 @@ fn checkpoint(rack: &Rack, before: &mut Option<Patch>) {
     }
 }
 
+/// Show the trim marks with room to grab and move either one.
+fn loop_view((first, end): (u32, u32), frames: u32) -> Option<(f64, f64)> {
+    let length = f64::from(end - first);
+    let padding = (length * 0.25).min((f64::from(frames) - length) * 0.5);
+    let span = (length + padding).max(MIN_SPAN);
+    let room = f64::from(frames) - span;
+    if room <= 0.0 {
+        return None;
+    }
+    let from = (f64::from(first) + f64::from(end) - span) * 0.5;
+    Some((from.clamp(0.0, room), span))
+}
+
+/// Align time and splice counters on the right, wrapping on narrow screens.
+fn readout(ui: &mut Ui, text: String, color: Color32) {
+    let galley = ui.painter().layout_no_wrap(text, FontId::monospace(13.0), color);
+    let space = ui.available_size_before_wrap().x - galley.size().x;
+    ui.add_space((space - 1.0).max(0.0));
+    ui.label(galley);
+}
+
+/// One undo step per drag or committed text edit.
+fn frame_input(
+    ui: &mut Ui,
+    label: &str,
+    mut frame: u32,
+    range: std::ops::RangeInclusive<u32>,
+    rack: &Rack,
+    before: &mut Option<Patch>,
+) -> Option<u32> {
+    let edit = ui
+        .add(
+            egui::DragValue::new(&mut frame)
+                .range(range)
+                .min_size(vec2(62.0, 26.0))
+                .update_while_editing(false)
+                .clip_text(true),
+        )
+        .accessible_name(label)
+        .on_hover_text("Drag or type a frame number");
+    if edit.drag_started() || (edit.changed() && !edit.dragged()) {
+        checkpoint(rack, before);
+    }
+    edit.changed().then_some(frame)
+}
+
 impl MovieEditor {
     /// An editor for module `id`, opening at `at`.
     pub fn new(id: ModuleId, at: Pos2) -> Self {
         Self {
             id,
             at,
+            path: String::new(),
             view: None,
             held: None,
             drag: None,
@@ -254,9 +321,14 @@ impl MovieEditor {
             return false;
         };
         let path = params.text();
-        let name = Path::new(&path)
-            .file_name()
-            .map_or_else(|| "no movie".into(), |n| n.to_string_lossy().into_owned());
+        if path != self.path {
+            *self = Self::new(self.id, self.at);
+            self.path = path;
+        }
+        let name = Path::new(&self.path).file_name().map_or_else(
+            || "Movie editor".into(),
+            |n| format!("Movie · {}", n.to_string_lossy()),
+        );
         if self.drag.is_none() {
             // Undo makes new params; hold on to those too.
             params.set_cue(self.held.map(|f| f as f32));
@@ -264,14 +336,24 @@ impl MovieEditor {
 
         let mut open = true;
         let mut before = None;
-        let shown = egui::Window::new(format!("Movie · {name}"))
+        let bounds = ctx.content_rect().size();
+        // Reserve room for the timeline and transport before sizing the
+        // picture. At narrower widths, the readouts can wrap to a new row.
+        let width = (bounds.x - 48.0).clamp(280.0, 500.0);
+        let available = bounds.y - if width < 500.0 { 440.0 } else { 310.0 };
+        let height = available.clamp(88.0, 360.0).min(width * 0.75);
+        let shown = egui::Window::new(name)
             .id(Id::unique(("movie editor", self.id)))
             .default_pos(self.at)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .show(ctx, |ui| match probe.timelines.get(&self.id) {
-                Some(&tl) => {
+            .vscroll(available < height)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                ui.spacing_mut().interact_size.y = 26.0;
+                if let Some(&tl) = probe.timelines.get(&self.id) {
                     let starts = splice_starts(&params.marks(), tl.fps, tl.frames);
                     if self.picked == Some(tl.splice) {
                         self.picked = None;
@@ -286,18 +368,23 @@ impl MovieEditor {
                         organize_slot,
                     };
                     let screen = probe.screens.get(&self.id).copied();
-                    self.contents(ui, &reel, screen, rack, &mut before);
-                }
-                None => {
-                    ui.set_width(PREVIEW.x);
-                    ui.label(if path.is_empty() {
-                        "No movie yet."
-                    } else {
-                        "Opening the movie… If it doesn't open, the warnings say why."
+                    self.contents(ui, &reel, screen, height, rack, &mut before);
+                } else {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(24.0);
+                        if self.path.is_empty() {
+                            ui.strong("Choose a movie to start editing");
+                            ui.weak("You can also drop a movie onto this module in the rack.");
+                        } else {
+                            ui.strong("Opening movie…");
+                            ui.weak("If playback doesn't start, check patch warnings.");
+                        }
+                        ui.add_space(6.0);
+                        if primary(ui, "Choose movie…").clicked() {
+                            *choose_movie = Some(self.id);
+                        }
+                        ui.add_space(24.0);
                     });
-                    if ui.button("Choose a movie…").clicked() {
-                        *choose_movie = Some(self.id);
-                    }
                 }
             });
         self.hovered = shown.is_some_and(|r| r.response.contains_pointer());
@@ -315,23 +402,30 @@ impl MovieEditor {
         ui: &mut Ui,
         reel: &Reel,
         screen: Option<egui::TextureId>,
+        height: f32,
         rack: &Rack,
         before: &mut Option<Patch>,
     ) {
-        let keys = if self.hovered && !ui.ctx().egui_wants_keyboard_input() {
+        let keys = if self.hovered
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.memory(|m| m.allows_interaction(ui.layer_id()))
+        {
             ui.input_mut(Keys::read)
         } else {
             Keys::default()
         };
         let (tl, count) = (reel.tl, reel.starts.len());
 
-        // The picture. Clicking it holds it still.
-        let (rect, response) = ui.allocate_exact_size(PREVIEW, Sense::click());
+        // Module screens are already letterboxed to 4:3.
+        let size = vec2(ui.available_width(), height);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 2.0, Color32::BLACK);
         if let Some(texture) = screen {
             let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-            painter.image(texture, rect, uv, Color32::WHITE);
+            let picture = Rect::from_center_size(rect.center(), fit(4.0 / 3.0, rect.size()));
+            painter.image(texture, picture, uv, Color32::WHITE);
         }
         if self.held.is_some() {
             let tag = Rect::from_min_size(rect.right_top() + vec2(-62.0, 8.0), vec2(54.0, 18.0));
@@ -340,44 +434,60 @@ impl MovieEditor {
                 tag.center(),
                 Align2::CENTER_CENTER,
                 "HELD",
-                FontId::proportional(11.0),
-                MARK,
+                FontId::monospace(12.0),
+                ACCENT,
             );
         }
         if response.clicked() || keys.hold {
             self.toggle_hold(reel);
         }
-        response.on_hover_text("Click to hold the picture still (space); again to play on");
+        response
+            .accessible_name("Hold or resume movie")
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Click or press Space to hold or resume playback");
 
-        ui.add_space(6.0);
         self.timeline(ui, reel, rack, before);
-        ui.add_space(6.0);
 
         let playhead = reel.playhead();
         let k = reel.splice;
         let mut step = keys.step;
-        ui.horizontal(|ui| {
-            if icon_button(ui, Icon::PreviousSplice, "Previous splice").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            let stride = if ui.input(|i| i.modifiers.shift) { 10 } else { 1 };
+            if icon_button(ui, Icon::PreviousSplice, "Previous splice", count > 1).clicked() {
                 self.go_to_splice(reel, (k + count - 1) % count, rack, before);
             }
-            if icon_button(ui, Icon::Back, "Back a frame (left arrow; with shift, 10)").clicked() {
-                step -= 1;
+            if icon_button(ui, Icon::Back, "Previous frame (Left arrow, Shift for 10)", true).clicked() {
+                step -= stride;
             }
-            let hold = if self.held.is_some() { "Play" } else { "Hold" };
+            let hold = if self.held.is_some() {
+                Button::new(RichText::new("Play").color(BG)).fill(ACCENT)
+            } else {
+                Button::new("Hold")
+            };
             if ui
-                .add_sized([44.0, 20.0], egui::Button::new(hold))
-                .on_hover_text("Hold the picture still, or play on (space)")
+                .add(hold.min_size(vec2(60.0, 26.0)))
+                .on_hover_text("Hold or resume playback (Space)")
                 .clicked()
             {
                 self.toggle_hold(reel);
             }
-            if icon_button(ui, Icon::On, "On a frame (right arrow; with shift, 10)").clicked() {
-                step += 1;
+            if icon_button(ui, Icon::On, "Next frame (Right arrow, Shift for 10)", true).clicked() {
+                step += stride;
             }
-            if icon_button(ui, Icon::NextSplice, "Next splice").clicked() {
+            if icon_button(ui, Icon::NextSplice, "Next splice", count > 1).clicked() {
                 self.go_to_splice(reel, (k + 1) % count, rack, before);
             }
-            ui.separator();
+            let time = clock(f64::from(playhead) / tl.fps);
+            readout(ui, format!("{time}  ·  Frame {playhead}"), TEXT);
+        });
+        if step != 0 {
+            self.step(reel, step, rack, before);
+        }
+
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            let (first, end) = reel.in_out(k);
+            let (start, stop) = reel.bounds(k);
             if ui
                 .button("Set In")
                 .on_hover_text("Start the loop here (I)")
@@ -386,33 +496,39 @@ impl MovieEditor {
             {
                 self.set_in_or_out(reel, playhead, true, rack, before);
             }
+            if let Some(frame) = frame_input(ui, "In frame", first, start..=end - 1, rack, before) {
+                reel.set_in(k, frame);
+                self.reveal(frame);
+            }
             if ui
                 .button("Set Out")
-                .on_hover_text("End the loop after this frame (O)")
+                .on_hover_text("End the loop here (O)")
                 .clicked()
                 || keys.set_out
             {
                 self.set_in_or_out(reel, playhead, false, rack, before);
             }
-            let whole = reel.in_out(k) != reel.bounds(k);
+            if let Some(frame) = frame_input(ui, "Out frame", end - 1, first..=stop - 1, rack, before) {
+                reel.set_out(k, frame + 1);
+                self.reveal(frame);
+            }
             if ui
-                .add_enabled(whole, egui::Button::new("Whole splice"))
-                .on_hover_text("In and Out at the ends of the splice")
+                .add_enabled((first, end) != (start, stop), Button::new("Reset trim"))
+                .on_hover_text("Restore the full length of each splice")
                 .clicked()
             {
                 checkpoint(rack, before);
                 reel.params.set(reel.in_slot, 0.0);
                 reel.params.set(reel.out_slot, 100.0);
             }
+            let duration = clock(f64::from(end - first) / tl.fps);
+            readout(ui, format!("Loop {duration}"), ACCENT);
         });
-        if step != 0 {
-            self.step(reel, step, rack, before);
-        }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let cut = playhead > 0 && !reel.starts.contains(&playhead);
             if ui
-                .add_enabled(cut, egui::Button::new("Splice here"))
+                .add_enabled(cut, Button::new("Splice here"))
                 .on_hover_text("Cut the movie at this frame (S)")
                 .clicked()
                 || (keys.splice && cut)
@@ -420,15 +536,19 @@ impl MovieEditor {
                 self.cut(reel, playhead, rack, before);
             }
             if ui
-                .add_enabled(count > 1, egui::Button::new("Join"))
-                .on_hover_text("Join this splice to the next one")
+                .add_enabled(count > 1, Button::new("Join"))
+                .on_hover_text(if k + 1 < count {
+                    "Join this splice to the next one"
+                } else {
+                    "Join this splice to the previous one"
+                })
                 .clicked()
             {
                 self.join(reel, rack, before);
             }
             if ui
-                .add_enabled(count > 1, egui::Button::new("Clear splices"))
-                .on_hover_text("One splice: the whole movie")
+                .add_enabled(count > 1, Button::new("Clear splices"))
+                .on_hover_text("Remove all splice points")
                 .clicked()
             {
                 checkpoint(rack, before);
@@ -436,52 +556,35 @@ impl MovieEditor {
                 reel.select(0, 1);
                 self.picked = Some(0);
             }
-            ui.separator();
-            if ui
-                .add_enabled(self.view.is_some(), egui::Button::new("Show all"))
-                .on_hover_text("Zoom out to the whole movie")
-                .clicked()
-            {
-                self.view = None;
+            if self.view.is_some() {
+                if ui
+                    .button("Show all")
+                    .on_hover_text("Show the whole movie")
+                    .clicked()
+                {
+                    self.view = None;
+                }
+            } else {
+                let zoom = loop_view(reel.in_out(k), tl.frames);
+                if ui
+                    .add_enabled(zoom.is_some(), Button::new("Zoom to loop"))
+                    .on_hover_text("Frame both trim marks in the timeline")
+                    .clicked()
+                {
+                    self.view = zoom;
+                }
             }
+            readout(ui, format!("Splice {} / {count}", k + 1), MUTED);
         });
-
-        ui.horizontal(|ui| {
-            ui.monospace(format!(
-                "{} · frame {playhead}",
-                clock(f64::from(playhead) / tl.fps)
-            ));
-            ui.separator();
-            ui.label(format!("Splice {} of {count}", k + 1));
-            ui.separator();
-            let (first, end) = reel.in_out(k);
-            let (start, stop) = reel.bounds(k);
-            let mut v = first;
-            ui.label("In");
-            let edit = ui.add(egui::DragValue::new(&mut v).range(start..=end - 1).speed(0.25));
-            if edit.changed() {
-                checkpoint(rack, before);
-                reel.set_in(k, v);
-            }
-            let mut v = end - 1;
-            ui.label("Out");
-            let edit = ui.add(egui::DragValue::new(&mut v).range(first..=stop - 1).speed(0.25));
-            if edit.changed() {
-                checkpoint(rack, before);
-                reel.set_out(k, v + 1);
-            }
-            ui.label(format!("Loop {}", clock(f64::from(end - first) / tl.fps)));
-        });
-        ui.small(
-            "Drag the In and Out brackets or the splice marks (shift: fine). Drag anywhere else \
-             to scrub, scroll to zoom. In and Out trim whichever splice plays.",
-        );
+        ui.weak("Drag to scrub or trim  ·  Shift for fine edits  ·  Scroll to zoom");
     }
 
     /// The timeline: splices, the loop, the marks, the playhead, a ruler.
     fn timeline(&mut self, ui: &mut Ui, reel: &Reel, rack: &Rack, before: &mut Option<Patch>) {
-        let (_, rect) = ui.allocate_space(vec2(PREVIEW.x, LANE_H + TRACK_H + RULER_H));
-        let response = ui.interact(rect, timeline_id(self.id), Sense::click_and_drag());
+        let (_, rect) = ui.allocate_space(vec2(ui.available_width(), LANE_H + TRACK_H + RULER_H));
+        let response = ui
+            .interact(rect, timeline_id(self.id), Sense::click_and_drag())
+            .accessible_name("Movie timeline");
         let frames = f64::from(reel.tl.frames);
 
         // Scroll to zoom about the pointer; sideways scrolling pans.
@@ -513,14 +616,24 @@ impl MovieEditor {
                 i.modifiers.shift,
             )
         });
-        if pressed
-            && response.hovered()
+        if response.hovered()
             && let Some(p) = pointer
         {
-            self.drag = self.grab(reel, &scale, p, rack, before);
+            let mark = scale.mark_at(reel, p);
+            let cursor = if mark.is_some() {
+                CursorIcon::ResizeHorizontal
+            } else if p.y < rect.top() + LANE_H {
+                CursorIcon::PointingHand
+            } else {
+                CursorIcon::Crosshair
+            };
+            ui.ctx().set_cursor_icon(cursor);
+            if pressed {
+                self.drag = self.grab(reel, &scale, p, mark, rack, before);
+            }
         }
         if self.drag.is_some() {
-            match pointer.filter(|_| down) {
+            match pointer.filter(|_| down && ui.memory(|m| m.allows_interaction(ui.layer_id()))) {
                 Some(p) => self.drag_to(reel, &scale, p.x, shift, rack, before),
                 None => {
                     self.drag = None;
@@ -541,28 +654,13 @@ impl MovieEditor {
         reel: &Reel,
         scale: &Scale,
         p: Pos2,
+        mark: Option<(Grab, u32)>,
         rack: &Rack,
         before: &mut Option<Patch>,
     ) -> Option<Drag> {
-        let lane = p.y < scale.rect.top() + LANE_H;
-        let ruler = p.y > scale.rect.top() + LANE_H + TRACK_H;
-        let (first, end) = reel.in_out(reel.splice);
-        let mut marks = Vec::new();
-        if !lane && !ruler {
-            marks.extend([(Grab::In, first), (Grab::Out, end)]);
-        }
-        if !ruler {
-            marks.extend((1..reel.starts.len()).map(|k| (Grab::Splice(k), reel.starts[k])));
-        }
-        // In and Out come first, so they can be picked up off a splice mark.
-        let near = marks
-            .into_iter()
-            .map(|(grab, frame)| (grab, frame, (scale.x(f64::from(frame)) - p.x).abs()))
-            .filter(|&(_, _, d)| d <= GRAB)
-            .min_by(|a, b| a.2.total_cmp(&b.2));
-        let (grab, at) = match near {
-            Some((grab, frame, _)) => (grab, f64::from(frame)),
-            None if lane => {
+        let (grab, at) = match mark {
+            Some((grab, frame)) => (grab, f64::from(frame)),
+            None if p.y < scale.rect.top() + LANE_H => {
                 let frame = scale.frame(p.x).clamp(0.0, f64::from(reel.tl.frames - 1));
                 self.go_to_splice(reel, reel.splice_of(frame as u32), rack, before);
                 return None;
@@ -638,10 +736,12 @@ impl MovieEditor {
                 stop - 1
             }
             Grab::Splice(s) => {
+                // Undo can remove a splice during its drag.
+                let Some(&start) = reel.starts.get(s) else { return };
                 let lo = reel.starts[s - 1] + 1;
                 let hi = reel.starts.get(s + 1).copied().unwrap_or(frames) - 1;
                 let frame = (drag.at.round().max(0.0) as u32).clamp(lo, hi.max(lo));
-                if frame != reel.starts[s] {
+                if frame != start {
                     edit(rack, before);
                     let mut starts = reel.starts.clone();
                     starts[s] = frame;
@@ -759,8 +859,8 @@ impl MovieEditor {
         let ruler = Rect::from_min_max(track.left_bottom(), rect.max);
         let (tl, k) = (reel.tl, reel.splice);
         let x = |frame: u32| scale.x(f64::from(frame));
-        let small = FontId::proportional(10.0);
-        painter.rect_filled(lane.union(track), 2.0, Color32::from_gray(14));
+        let small = FontId::monospace(11.0);
+        painter.rect_filled(lane.union(track), 2.0, BG);
 
         // Splices, the one playing lighter, numbered when there's room.
         for (s, &start) in reel.starts.iter().enumerate() {
@@ -769,35 +869,36 @@ impl MovieEditor {
             if x1 <= x0 {
                 continue;
             }
-            let shade = match s {
-                _ if s == k => 46,
-                _ if s % 2 == 0 => 28,
-                _ => 21,
+            let shade = if s == k {
+                RAISED
+            } else if s % 2 == 0 {
+                SURFACE
+            } else {
+                BG
             };
-            painter.rect_filled(
-                Rect::from_x_y_ranges(x0..=x1, track.y_range()),
-                0.0,
-                Color32::from_gray(shade),
-            );
-            if x1 - x0 > 14.0 && reel.starts.len() > 1 {
-                let color = if s == k { MARK } else { Color32::from_gray(150) };
+            painter.rect_filled(Rect::from_x_y_ranges(x0..=x1, track.y_range()), 0.0, shade);
+            if x1 - x0 > 24.0 {
+                let label = if x1 - x0 > 90.0 {
+                    format!("Splice {}", s + 1)
+                } else {
+                    (s + 1).to_string()
+                };
                 painter.text(
                     pos2((x0 + x1) / 2.0, lane.center().y),
                     Align2::CENTER_CENTER,
-                    format!("{}", s + 1),
+                    label,
                     small.clone(),
-                    color,
+                    if s == k { ACCENT } else { MUTED },
                 );
             }
         }
 
         // The loop as it plays, CV and all.
-        let accent = panel::category_color(Category::Io);
         let band = track.shrink2(vec2(0.0, 7.0));
         painter.rect_filled(
             Rect::from_x_y_ranges(x(tl.first)..=x(tl.last + 1), band.y_range()),
             0.0,
-            accent.gamma_multiply(0.6),
+            RAISED.lerp_to_gamma(ACCENT, 0.48),
         );
 
         // Frame by frame, once frames are wide enough to see.
@@ -809,7 +910,7 @@ impl MovieEditor {
                 let fx = x(f);
                 painter.line_segment(
                     [pos2(fx, track.bottom() - 5.0), pos2(fx, track.bottom())],
-                    Stroke::new(1.0, Color32::from_gray(90)),
+                    Stroke::new(1.0, MUTED),
                 );
             }
         }
@@ -818,7 +919,7 @@ impl MovieEditor {
             let sx = x(start);
             painter.line_segment(
                 [pos2(sx, lane.top()), pos2(sx, track.bottom())],
-                Stroke::new(1.5, Color32::from_gray(225)),
+                Stroke::new(1.5, TEXT),
             );
             painter.add(Shape::convex_polygon(
                 vec![
@@ -826,7 +927,7 @@ impl MovieEditor {
                     pos2(sx + 4.0, lane.top()),
                     pos2(sx, lane.top() + 6.0),
                 ],
-                Color32::from_gray(225),
+                TEXT,
                 Stroke::NONE,
             ));
         }
@@ -854,15 +955,12 @@ impl MovieEditor {
             let tx = scale.x(tick);
             painter.line_segment(
                 [pos2(tx, ruler.top()), pos2(tx, ruler.top() + 4.0)],
-                Stroke::new(1.0, Color32::from_gray(120)),
+                Stroke::new(1.0, MUTED),
             );
-            painter.text(
-                pos2(tx + 3.0, ruler.top() + 3.0),
-                Align2::LEFT_TOP,
-                clock(tick / fps),
-                small.clone(),
-                Color32::from_gray(160),
-            );
+            let label = painter.layout_no_wrap(clock(tick / fps), small.clone(), MUTED);
+            if tx + 3.0 + label.size().x <= ruler.right() {
+                painter.galley(pos2(tx + 3.0, ruler.top() + 4.0), label, MUTED);
+            }
             tick += step;
         }
 
@@ -877,9 +975,10 @@ impl MovieEditor {
             );
         }
         painter.line_segment(
-            [pos2(px, lane.top() + 2.0), pos2(px, track.bottom())],
+            [pos2(px, track.top()), pos2(px, track.bottom())],
             Stroke::new(2.0, PLAYHEAD),
         );
+        painter.circle_filled(pos2(px, track.top()), 3.5, PLAYHEAD);
 
         // Which frame is under the pointer.
         if let Some(p) = hover.filter(|p| rect.contains(*p) && self.drag.is_none()) {
@@ -895,11 +994,7 @@ impl MovieEditor {
                 (hx + 4.0).min(rect.right() - galley.size().x - 2.0),
                 ruler.bottom() - galley.size().y - 1.0,
             );
-            painter.rect_filled(
-                Rect::from_min_size(at, galley.size()).expand(2.0),
-                2.0,
-                Color32::from_gray(30),
-            );
+            painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(2.0), 2.0, BG);
             painter.galley(at, galley, Color32::WHITE);
         }
     }
@@ -915,9 +1010,15 @@ enum Icon {
 
 /// A button with a transport icon drawn on it. The UI font has no such
 /// symbols.
-fn icon_button(ui: &mut Ui, icon: Icon, tip: &str) -> egui::Response {
-    let response = ui.add_sized([26.0, 20.0], egui::Button::new(""));
-    let color = ui.visuals().widgets.style(&response).fg_stroke.color;
+fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, enabled: bool) -> egui::Response {
+    let response = ui
+        .add_enabled(enabled, Button::new("").min_size(vec2(32.0, 26.0)))
+        .accessible_name(tip);
+    let color = if enabled {
+        ui.visuals().widgets.style(&response).fg_stroke.color
+    } else {
+        MUTED.gamma_multiply(0.65)
+    };
     let c = response.rect.center();
     let left = |x: f32| {
         let points = vec![
@@ -953,8 +1054,8 @@ pub fn timeline_id(id: ModuleId) -> Id {
 
 /// A loop mark: a bracket opening into the loop.
 fn bracket(painter: &Painter, x: f32, track: Rect, opens_right: bool) {
-    let foot = if opens_right { 5.0 } else { -5.0 };
-    let stroke = Stroke::new(2.0, MARK);
+    let foot = if opens_right { 7.0 } else { -7.0 };
+    let stroke = Stroke::new(3.0, ACCENT);
     painter.line_segment(
         [pos2(x, track.top() + 2.0), pos2(x, track.bottom() - 2.0)],
         stroke,
@@ -974,7 +1075,7 @@ pub fn draw_strip(painter: &Painter, screen: Rect, tl: &Timeline, marks: &[f64])
     painter.rect_filled(
         Rect::from_x_y_ranges(x(tl.first)..=x(tl.last + 1), strip.y_range()),
         0.0,
-        panel::category_color(Category::Io).gamma_multiply(0.8),
+        ACCENT.gamma_multiply(0.8),
     );
     for &start in &splice_starts(marks, tl.fps, tl.frames)[1..] {
         painter.line_segment(
@@ -1015,5 +1116,106 @@ mod tests {
     fn times_read_as_a_clock() {
         assert_eq!(clock(62.5), "1:02.50");
         assert_eq!(clock(11.4583), "0:11.46");
+    }
+
+    #[test]
+    fn zoom_to_loop_keeps_both_handles_and_respects_clip_ends() {
+        assert_eq!(loop_view((0, 240), 240), None);
+        assert_eq!(loop_view((0, 1), 240), Some((0.0, MIN_SPAN)));
+        assert_eq!(loop_view((239, 240), 240), Some((240.0 - MIN_SPAN, MIN_SPAN)));
+        let (from, span) = loop_view((36, 84), 240).unwrap();
+        assert!(from > 0.0 && from < 36.0);
+        assert!(from + span > 84.0 && from + span < 240.0);
+    }
+
+    fn editor_with_clip() -> (Rack, MovieEditor, ProbeView) {
+        let mut rack = Rack::default();
+        let movie = rack.add_module(dov_modules::find("dov.movie").unwrap(), 0, 0);
+        rack.module(movie)
+            .unwrap()
+            .params
+            .set_text("a-long-file-name-to-test-window-title-truncation.mov");
+        let probe = ProbeView {
+            texture: egui::TextureId::Managed(0),
+            aspect: 4.0 / 3.0,
+            screens: Default::default(),
+            controls: Default::default(),
+            notes: Default::default(),
+            timelines: [(
+                movie,
+                Timeline {
+                    frames: 120_000,
+                    fps: 24.0,
+                    splice: 0,
+                    first: 120,
+                    last: 115_002,
+                    frame: 107_236,
+                },
+            )]
+            .into(),
+        };
+        (rack, MovieEditor::new(movie, Pos2::ZERO), probe)
+    }
+
+    #[test]
+    fn movie_editor_fits_compact_windows() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let (mut rack, mut editor, probe) = editor_with_clip();
+        for size in [
+            vec2(1280.0, 800.0),
+            vec2(800.0, 500.0),
+            vec2(440.0, 540.0),
+            vec2(360.0, 380.0),
+        ] {
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            for _ in 0..4 {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |_| {
+                        editor.show(&ctx, &mut rack, &probe, &mut None);
+                    },
+                )
+                .drop_without_applying_deltas();
+            }
+            let window = ctx
+                .memory(|m| m.area_rect(Id::unique(("movie editor", editor.id))))
+                .unwrap();
+            assert!(
+                screen.expand(1.0).contains_rect(window),
+                "{window:?} outside {screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modal_keeps_the_editors_shortcuts() {
+        let ctx = egui::Context::default();
+        let (mut rack, mut editor, probe) = editor_with_clip();
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            editor.show(&ctx, &mut rack, &probe, &mut None);
+            egui::Modal::new(Id::unique("help")).show(&ctx, |_| {});
+        })
+        .drop_without_applying_deltas();
+        editor.hovered = true;
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |_| {
+            editor.show(&ctx, &mut rack, &probe, &mut None);
+            assert!(ctx.input(|i| i.key_pressed(Key::S)));
+        })
+        .drop_without_applying_deltas();
+        assert!(rack.module(editor.id).unwrap().params.marks().is_empty());
     }
 }

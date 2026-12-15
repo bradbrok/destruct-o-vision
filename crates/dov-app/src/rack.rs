@@ -40,6 +40,7 @@ pub struct Rack {
     dirty: bool,
     /// Where this patch was loaded from or last saved to.
     pub path: Option<PathBuf>,
+    pub demo_name: Option<&'static str>,
     /// Unsaved changes (structure or params).
     pub modified: bool,
     /// Packages the loaded patch said it needs, kept for modules that
@@ -445,11 +446,10 @@ impl Rack {
             return;
         };
         let col = self.free_column(row.max(0), col, hp, Some(id));
-        if let Some(m) = self.modules.iter_mut().find(|m| m.id == id)
-            && m.pos != (row.max(0), col)
-        {
-            m.pos = (row.max(0), col);
-            self.modified = true;
+        let pos = (row.max(0), col);
+        if let Some(i) = self.modules.iter().position(|m| m.id == id && m.pos != pos) {
+            self.checkpoint();
+            self.modules[i].pos = pos;
         }
     }
 
@@ -464,6 +464,20 @@ impl Rack {
         });
         self.cables.push(Cable { from, to, color });
         self.dirty = true;
+    }
+
+    /// Commit a cable drag in one undo step, including any displaced cable.
+    pub fn repatch(&mut self, old: &PortAddr, destination: Option<PortAddr>) {
+        if destination.as_ref() == Some(old) {
+            return;
+        }
+        if let Some(mut cable) = self.take_cable(old)
+            && let Some(to) = destination
+        {
+            self.cables.retain(|c| c.to != to);
+            cable.to = to;
+            self.cables.push(cable);
+        }
     }
 
     /// Removes the cable feeding `to`, returning it.

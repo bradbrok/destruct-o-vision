@@ -18,7 +18,8 @@ use crate::art::LoadedArt;
 use crate::dialog;
 use crate::movie_editor::{self, MovieEditor};
 use crate::panel::{self, ATTEN_R, Element, HP, JACK_R, KNOB_R, Placed, ROW_H};
-use crate::rack::Rack;
+use crate::rack::{Rack, RackModule};
+use crate::theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
@@ -41,7 +42,8 @@ struct Jack {
 struct CableDrag {
     /// The end that stays put; the other follows the pointer.
     anchor: PortEnd,
-    color: Option<u8>,
+    /// Keep a picked-up cable connected until the drop is committed.
+    original: Option<dov_core::Cable>,
 }
 
 struct ModuleDrag {
@@ -55,8 +57,8 @@ enum Action {
     /// Push a state captured before an in-place param edit.
     Undo(Box<Patch>),
     Move(ModuleId, i32, i32),
-    Take(PortAddr),
-    Connect(PortAddr, PortAddr, Option<u8>),
+    Repatch(PortAddr, Option<PortAddr>),
+    Connect(PortAddr, PortAddr),
     Disconnect(PortAddr),
     Remove(ModuleId),
     Duplicate(ModuleId),
@@ -86,6 +88,13 @@ pub struct ProbeView {
 
 pub struct RackView {
     scene_rect: Rect,
+    /// Follow the patch bounds until the user pans or zooms.
+    auto_fit: bool,
+    pub dim_cables: bool,
+    hovered_jack: Option<PortAddr>,
+    pub probe_label: Option<String>,
+    pub probe_value: Option<f32>,
+    pub browse_at: Option<(i32, i32)>,
     cable_drag: Option<CableDrag>,
     module_drag: Option<ModuleDrag>,
     menu_at: Option<Pos2>,
@@ -107,8 +116,13 @@ pub struct RackView {
 impl Default for RackView {
     fn default() -> Self {
         Self {
-            // ZERO makes the scene fit its contents on the first frame.
             scene_rect: Rect::ZERO,
+            auto_fit: true,
+            dim_cables: false,
+            hovered_jack: None,
+            probe_label: None,
+            probe_value: None,
+            browse_at: None,
             cable_drag: None,
             module_drag: None,
             menu_at: None,
@@ -122,20 +136,130 @@ impl Default for RackView {
     }
 }
 
+fn module_rect(m: &RackModule) -> Rect {
+    Rect::from_min_size(
+        pos2(m.pos.1 as f32 * HP, m.pos.0 as f32 * ROW_H),
+        vec2(m.hp() as f32 * HP, ROW_H),
+    )
+}
+
+fn rack_bounds(rack: &Rack) -> Rect {
+    rack.modules
+        .iter()
+        .map(module_rect)
+        .reduce(Rect::union)
+        .unwrap_or_else(|| Rect::from_min_size(Pos2::ZERO, vec2(60.0 * HP, ROW_H)))
+}
+
+const MIN_ZOOM: f32 = 0.12;
+const MAX_ZOOM: f32 = 2.0;
+
 impl RackView {
-    /// Zoom to fit the whole rack on the next frame.
     pub fn fit(&mut self) {
-        self.scene_rect = Rect::ZERO;
+        self.auto_fit = true;
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.to_global.scaling
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.auto_fit = false;
+        self.scene_rect = Rect::from_center_size(
+            self.scene_rect.center(),
+            self.scene_rect.size() * (self.zoom() / zoom.clamp(MIN_ZOOM, MAX_ZOOM)),
+        );
+    }
+
+    fn focus_panel(&mut self, panel: Rect) {
+        let viewport = self.scene_rect.size() * self.zoom();
+        let scale = (viewport / panel.expand(12.0).size()).min_elem().min(1.4);
+        self.set_zoom(scale);
+        self.scene_rect = Rect::from_center_size(panel.center(), self.scene_rect.size());
+    }
+
+    /// Keep new modules visible without losing the user's working scale.
+    pub fn reveal(&mut self, rack: &Rack, id: ModuleId) {
+        let Some(m) = rack.module(id) else { return };
+        let panel = module_rect(m);
+        if !self.auto_fit && !self.scene_rect.contains_rect(panel) {
+            self.scene_rect = Rect::from_center_size(panel.center(), self.scene_rect.size());
+        }
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.module_drag.is_some() || self.cable_drag.is_some()
+    }
+
+    /// Miniature of the actual patch. Click a module to edit at full scale,
+    /// or drag over the map to pan without changing magnification.
+    pub fn navigator(&mut self, ui: &mut Ui, rack: &Rack) {
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 124.0), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, theme::BG);
+        if rack.modules.is_empty() {
+            return;
+        }
+        let world = rack_bounds(rack);
+        let scale = ((rect.size() - vec2(24.0, 20.0)) / world.size()).min_elem();
+        let map = TSTransform::new(rect.center().to_vec2() - world.center().to_vec2() * scale, scale);
+        let pointer = response.hover_pos().or_else(|| response.interact_pointer_pos());
+        for m in &rack.modules {
+            let r = map * module_rect(m);
+            let tint = panel::category_color(m.ty.desc.category);
+            let hot = pointer.is_some_and(|p| r.contains(p));
+            let block = r.shrink(0.8_f32.min(r.width() * 0.1));
+            painter.rect_filled(
+                block,
+                1.0,
+                theme::SURFACE.lerp_to_gamma(tint, if hot { 0.9 } else { 0.42 }),
+            );
+            painter.hline(block.x_range(), block.top(), egui::Stroke::new(1.6, tint));
+            if hot {
+                response.clone().on_hover_text(m.ty.desc.name);
+                if response.clicked() {
+                    self.focus_panel(module_rect(m));
+                }
+            }
+        }
+        if response.dragged()
+            && let Some(p) = pointer
+        {
+            self.auto_fit = false;
+            self.scene_rect = Rect::from_center_size(map.inverse() * p, self.scene_rect.size());
+        }
+        let view = (map * self.scene_rect).intersect(rect.shrink(3.0));
+        if view.is_positive() {
+            painter.rect_stroke(
+                view,
+                2.0,
+                egui::Stroke::new(1.0, theme::TEXT),
+                egui::StrokeKind::Inside,
+            );
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
 
     /// Draws the rack and handles editing. Returns the module output to probe.
     pub fn show(&mut self, ui: &mut Ui, rack: &mut Rack, probe: &ProbeView) -> Option<(ModuleId, usize)> {
         let mut target = None;
+        let viewport = ui.available_rect_before_wrap();
         let mut scene_rect = self.scene_rect;
-        egui::Scene::new()
-            .zoom_range(0.2..=1.5)
+        if self.auto_fit || !scene_rect.is_positive() {
+            // Leave space for plugs and the sag of cables below the last row.
+            let mut bounds = rack_bounds(rack).expand(18.0);
+            // Keep jack positions stable as the first cable is connected.
+            bounds.max.y += 58.0;
+            let scale = (viewport.size() / bounds.size()).min_elem().clamp(MIN_ZOOM, 1.15);
+            scene_rect = Rect::from_center_size(bounds.center(), viewport.size() / scale);
+        }
+        let response = egui::Scene::new()
+            .zoom_range(MIN_ZOOM..=MAX_ZOOM)
             .show(ui, &mut scene_rect, |ui| target = self.contents(ui, rack, probe));
-        self.scene_rect = scene_rect;
+        if response.response.changed() {
+            self.auto_fit = false;
+        }
         if let Some(editor) = &mut self.editor
             && !editor.show(ui.ctx(), rack, probe, &mut self.choose_movie)
         {
@@ -154,34 +278,50 @@ impl RackView {
             .layer_transform_to_global(ui.layer_id())
             .unwrap_or_default();
 
-        // Rails: the occupied rows plus an empty one, with room to the right.
-        let rows = rack.modules.iter().map(|m| m.pos.0 + 1).max().unwrap_or(1) + 1;
-        let cols = rack
-            .modules
-            .iter()
-            .map(|m| m.pos.1 + m.hp())
-            .max()
-            .unwrap_or(0)
-            .max(60)
-            + 24;
-        let world = Rect::from_min_size(Pos2::ZERO, vec2(cols as f32 * HP, rows as f32 * ROW_H));
-        let background = ui.allocate_rect(world, Sense::click());
+        self.hovered_jack = None;
+        self.probe_label = None;
+        self.probe_value = None;
+        // Capture the live pan/zoom before processing actions that may
+        // recenter the view, e.g. duplicating a module near the right edge.
+        self.scene_rect = ui.clip_rect();
+        // Draw rails to the edges, even when the patch is smaller than the
+        // window. Limit work to visible rows and columns when panned far away.
+        let clip = ui.clip_rect();
+        let background = ui.allocate_rect(clip, Sense::click());
         let painter = ui.painter().clone();
-        for r in 0..rows {
-            let row = Rect::from_min_size(pos2(0.0, r as f32 * ROW_H), vec2(world.width(), ROW_H));
+        let x = (clip.left() / (4.0 * HP)).floor() * 4.0 * HP;
+        for r in (clip.top() / ROW_H).floor() as i32..(clip.bottom() / ROW_H).ceil() as i32 {
+            let row = Rect::from_min_size(pos2(x, r as f32 * ROW_H), vec2(clip.right() - x, ROW_H));
             panel::draw_rack_row(&painter, row);
         }
         if background.secondary_clicked() {
             self.menu_at = pointer;
         }
-        let menu_at = self.menu_at.unwrap_or_default();
+        let at = self.menu_at.unwrap_or_default();
+        let position = |p: Pos2| {
+            (
+                (p.y / ROW_H).floor().max(0.0) as i32,
+                (p.x / HP).round().max(0.0) as i32,
+            )
+        };
+        if background.double_clicked() {
+            self.browse_at = pointer.map(position);
+        }
         background.context_menu(|ui| {
+            let (row, col) = position(at);
+            if ui.button("Search modules…").clicked() {
+                self.browse_at = Some((row, col));
+                ui.close();
+            }
+            ui.separator();
             if let Some(ty) = add_module_menu(ui) {
-                let row = (menu_at.y / ROW_H).floor() as i32;
-                let col = (menu_at.x / HP).round() as i32;
                 actions.push(Action::Add(ty, row, col));
             }
         });
+        if self.dragging() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cable_drag = None;
+            self.module_drag = None;
+        }
 
         // Jack positions first: cables and drops need every module's jacks.
         let origin = |id: ModuleId, pos: (i32, i32), drag: &Option<ModuleDrag>| match drag {
@@ -224,10 +364,9 @@ impl RackView {
             if response.contains_pointer() {
                 self.hovered_module = Some(id);
             }
-            if response.drag_started()
+            if response.drag_started_by(egui::PointerButton::Primary)
                 && let Some(p) = pointer
             {
-                actions.push(Action::Undo(Box::new(rack.to_patch())));
                 self.module_drag = Some(ModuleDrag {
                     id,
                     grab: p - at,
@@ -242,12 +381,26 @@ impl RackView {
             }
             if response.drag_stopped()
                 && let Some(d) = self.module_drag.take()
+                && pointer.is_some_and(|p| clip.contains(p))
             {
                 let row = (d.origin.y / ROW_H).round() as i32;
                 let col = (d.origin.x / HP).round() as i32;
                 actions.push(Action::Move(id, row, col));
             }
+            if response.hovered() && pointer.is_some_and(|p| p.y < rect.top() + panel::HEADER_H) {
+                response.clone().on_hover_ui(|ui| {
+                    ui.set_max_width(290.0);
+                    ui.strong(desc.name);
+                    ui.label(desc.description);
+                    ui.weak("Double-click to focus  ·  F to fit the rack");
+                });
+            }
+            if response.double_clicked() {
+                self.focus_panel(rect);
+            }
+            response.clone().on_hover_cursor(egui::CursorIcon::Grab);
             response.context_menu(|ui| {
+                ui.set_max_width(310.0);
                 ui.strong(desc.name);
                 ui.label(desc.description);
                 ui.separator();
@@ -315,16 +468,37 @@ impl RackView {
         }
 
         let pos_of = |end: PortEnd| jacks.iter().find(|j| j.end == end).map(|j| j.pos);
-        for c in &rack.cables {
-            let ends = (end_of(rack, &c.from, Side::Out), end_of(rack, &c.to, Side::In));
-            if let (Some(a), Some(b)) = (ends.0.and_then(pos_of), ends.1.and_then(pos_of)) {
-                panel::draw_cable(&painter, a, b, panel::cable_color(c.color));
+        // Draw the traced signal last, above all the dimmed connections.
+        let tracing = self
+            .hovered_jack
+            .as_ref()
+            .filter(|port| rack.cables.iter().any(|c| c.from == **port || c.to == **port));
+        for front in [false, true] {
+            if front && tracing.is_none() {
+                continue;
+            }
+            for c in &rack.cables {
+                let traced = tracing.is_some_and(|p| p == &c.from || p == &c.to);
+                if traced != front || self.cable_drag.as_ref().and_then(|d| d.original.as_ref()) == Some(c) {
+                    continue;
+                }
+                let ends = (end_of(rack, &c.from, Side::Out), end_of(rack, &c.to, Side::In));
+                if let (Some(a), Some(b)) = (ends.0.and_then(pos_of), ends.1.and_then(pos_of)) {
+                    let color = panel::cable_color(c.color);
+                    let dim = !traced && (tracing.is_some() || self.dim_cables || self.cable_drag.is_some());
+                    panel::draw_cable(
+                        &painter,
+                        a,
+                        b,
+                        if dim { color.gamma_multiply(0.18) } else { color },
+                    );
+                }
             }
         }
 
         // The cable being patched follows the pointer and snaps to valid jacks.
         if let Some(drag) = &self.cable_drag {
-            let target = pointer.and_then(|p| {
+            let target = pointer.filter(|p| clip.contains(*p)).and_then(|p| {
                 jacks
                     .iter()
                     .filter(|j| compatible(rack, drag.anchor, j.end))
@@ -332,20 +506,30 @@ impl RackView {
                     .filter(|j| j.pos.distance(p) < 2.0 * JACK_R)
             });
             if let (Some(a), Some(p)) = (pos_of(drag.anchor), pointer) {
-                let color = drag.color.map_or(Color32::from_gray(230), panel::cable_color);
+                let color = drag
+                    .original
+                    .as_ref()
+                    .map_or(theme::TEXT, |c| panel::cable_color(c.color));
                 panel::draw_cable(&painter, a, target.map_or(p, |j| j.pos), color);
             }
-            if ui.input(|i| i.pointer.any_released()) {
-                if let Some(target) = target {
+            if ui.input(|i| i.pointer.primary_released()) && pointer.is_some_and(|p| clip.contains(p)) {
+                if let Some(c) = &drag.original {
+                    actions.push(Action::Repatch(
+                        c.to.clone(),
+                        target.and_then(|j| port_addr(rack, j.end)),
+                    ));
+                } else if let Some(target) = target {
                     let (out, inp) = if drag.anchor.side == Side::Out {
                         (drag.anchor, target.end)
                     } else {
                         (target.end, drag.anchor)
                     };
                     if let (Some(from), Some(to)) = (port_addr(rack, out), port_addr(rack, inp)) {
-                        actions.push(Action::Connect(from, to, drag.color));
+                        actions.push(Action::Connect(from, to));
                     }
                 }
+                self.cable_drag = None;
+            } else if !ui.input(|i| i.pointer.primary_down()) {
                 self.cable_drag = None;
             }
         }
@@ -368,7 +552,7 @@ impl RackView {
             match onto.filter(|_| k == 0) {
                 Some(id) => actions.push(Action::SetText(id, path)),
                 None => {
-                    let at = pointer.unwrap_or(pos2(0.0, (rows - 1) as f32 * ROW_H));
+                    let at = pointer.unwrap_or(pos2(0.0, rack_bounds(rack).bottom()));
                     let row = (at.y / ROW_H).floor() as i32;
                     let col = (at.x / HP).round() as i32;
                     actions.push(Action::AddMovie(path, row, col));
@@ -380,18 +564,19 @@ impl RackView {
             match action {
                 Action::Undo(patch) => rack.push_undo(*patch),
                 Action::Move(id, row, col) => rack.move_module(id, row, col),
-                Action::Take(addr) => {
-                    rack.take_cable(&addr);
-                }
-                Action::Connect(from, to, color) => rack.connect(from, to, color),
+                Action::Repatch(addr, dest) => rack.repatch(&addr, dest),
+                Action::Connect(from, to) => rack.connect(from, to, None),
                 Action::Disconnect(addr) => rack.disconnect_all(&addr),
                 Action::Remove(id) => rack.remove_module(id),
                 Action::Duplicate(id) => {
-                    rack.duplicate(id);
+                    if let Some(new) = rack.duplicate(id) {
+                        self.reveal(rack, new);
+                    }
                 }
                 Action::Reset(id) => rack.reset_params(id),
                 Action::Add(ty, row, col) => {
-                    rack.add_module(ty, row.max(0), col.max(0));
+                    let id = rack.add_module(ty, row.max(0), col.max(0));
+                    self.reveal(rack, id);
                 }
                 Action::AddMovie(path, row, col) => {
                     if let Some(ty) = dov_modules::find("dov.movie") {
@@ -455,10 +640,16 @@ impl RackView {
                     .align(egui::Align2::CENTER_CENTER)
                     .char_limit(80);
                 let response = ui.put(cell.shrink2(vec2(0.0, 3.0)), field);
+                // One undo step per typing session, only after a real edit.
+                let editing = response.id.with("text changed");
                 if response.gained_focus() {
-                    actions.push(Action::Undo(Box::new(ctx.rack.to_patch())));
+                    ui.data_mut(|d| d.remove::<bool>(editing));
                 }
                 if response.changed() {
+                    if !ui.data(|d| d.get_temp::<bool>(editing).unwrap_or_default()) {
+                        actions.push(Action::Undo(Box::new(ctx.rack.to_patch())));
+                        ui.data_mut(|d| d.insert_temp(editing, true));
+                    }
                     params.set_text(&text);
                 }
                 response.on_hover_text("Type here; the text renders live");
@@ -797,6 +988,7 @@ impl RackView {
             Id::unique(("jack", end)),
             Sense::click_and_drag(),
         );
+        let response = response.on_hover_cursor(egui::CursorIcon::Crosshair);
         let Some(addr) = port_addr(rack, end) else { return };
         let highlight = match &self.cable_drag {
             Some(d) if compatible(rack, d.anchor, end) => Some(Color32::from_rgb(120, 255, 160)),
@@ -806,20 +998,17 @@ impl RackView {
         panel::draw_jack(ctx.painter, center, kind, highlight);
 
         let plugged = (end.side == Side::In).then(|| rack.cable_into(&addr)).flatten();
-        if response.drag_started() {
+        if response.drag_started_by(egui::PointerButton::Primary) {
             self.cable_drag = Some(
                 match plugged.and_then(|c| Some((c, end_of(rack, &c.from, Side::Out)?))) {
                     // Grab the plug: move this cable's input end.
-                    Some((cable, from)) => {
-                        actions.push(Action::Take(addr.clone()));
-                        CableDrag {
-                            anchor: from,
-                            color: Some(cable.color),
-                        }
-                    }
+                    Some((cable, from)) => CableDrag {
+                        anchor: from,
+                        original: Some(cable.clone()),
+                    },
                     None => CableDrag {
                         anchor: end,
-                        color: None,
+                        original: None,
                     },
                 },
             );
@@ -844,6 +1033,10 @@ impl RackView {
             panel::draw_led(ctx.painter, center + vec2(JACK_R + 4.0, -JACK_R + 1.0), v);
         }
         if response.hovered() && self.cable_drag.is_none() {
+            self.hovered_jack = Some(addr.clone());
+            self.probe_value = value;
+            let suffix = if carried.is_none() { "  ·  Unpatched" } else { "" };
+            self.probe_label = Some(format!("{} · {name}{suffix}", ctx.desc.name));
             *probe_target = source;
         }
 
@@ -939,6 +1132,7 @@ fn knob(
         id,
         Sense::click_and_drag(),
     );
+    let response = response.on_hover_cursor(egui::CursorIcon::ResizeVertical);
     let params = ctx.params;
     if response.drag_started() {
         actions.push(Action::Undo(Box::new(ctx.rack.to_patch())));
@@ -948,7 +1142,9 @@ fn knob(
         } else {
             150.0
         };
-        let n = to_norm(params.get(slot)) - response.drag_delta().y / speed;
+        // Knob sensitivity is in screen points, independent of rack zoom.
+        let dy = ui.input(|i| i.pointer.delta().y);
+        let n = to_norm(params.get(slot)) - dy / speed;
         params.set(slot, from_norm(n.clamp(0.0, 1.0)));
     }
     if response.double_clicked() {
@@ -1427,6 +1623,68 @@ mod tests {
         assert!(h.rack.cables.is_empty(), "cable picked up and dropped");
         assert!(h.rack.undo(), "undo brings it back");
         assert_eq!(h.rack.cables.len(), 1);
+    }
+
+    #[test]
+    fn cancelling_a_repatch_keeps_the_live_connection_and_history() {
+        let (rack, vco, out) = two_modules();
+        let mut h = Harness::new(rack);
+        let a = h.jack(vco, Side::Out, "out");
+        let b = h.jack(out, Side::In, "sig");
+        h.drag(a, b);
+        h.rack.clear_history();
+        let original = h.rack.cables.clone();
+        h.rack.take_dirty();
+        h.press(b, PointerButton::Primary, true);
+        let away = b + vec2(40.0, 60.0);
+        h.frame(vec![Event::PointerMoved(away)]);
+        assert!(h.view.dragging());
+        assert_eq!(h.rack.cables, original);
+        h.key(egui::Key::Escape, Modifiers::NONE);
+        h.press(away, PointerButton::Primary, false);
+        assert_eq!(h.rack.cables, original);
+        assert!(!h.rack.can_undo() && !h.rack.take_dirty());
+    }
+
+    #[test]
+    fn one_undo_restores_both_cables_after_a_repatch() {
+        let (mut rack, vco, out) = two_modules();
+        let other = rack.add_module(dov_modules::find("dov.output").unwrap(), 0, 40);
+        let other_source = rack.add_module(dov_modules::find("dov.vco").unwrap(), 0, 60);
+        let mut h = Harness::new(rack);
+        let a = h.jack(vco, Side::Out, "out");
+        let b = h.jack(out, Side::In, "sig");
+        let c = h.jack(other, Side::In, "sig");
+        h.drag(a, b);
+        h.drag(h.jack(other_source, Side::Out, "out"), c);
+        let original = h.rack.cables.clone();
+        assert_eq!(original.len(), 2);
+        h.rack.clear_history();
+        h.drag(b, c);
+        assert_eq!(h.rack.cables.len(), 1);
+        assert_eq!(h.rack.cables[0].from.module, vco);
+        assert_eq!(h.rack.cables[0].to.module, other);
+        assert_eq!(h.rack.cables[0].color, original[0].color);
+        assert!(h.rack.undo());
+        assert_eq!(h.rack.cables, original);
+        assert!(!h.rack.can_undo());
+    }
+
+    #[test]
+    fn zoom_pan_and_fit_keep_the_patch_reachable() {
+        let (rack, _, _) = two_modules();
+        let mut h = Harness::new(rack);
+        let initial = h.view.scene_rect;
+        h.view.set_zoom(2.0);
+        h.frame(vec![]);
+        assert!((h.view.zoom() - 2.0).abs() < 0.01);
+        let center = h.view.scene_rect.center();
+        h.drag(pos2(15.0, 120.0), pos2(95.0, 120.0));
+        assert!(h.view.scene_rect.center().x < center.x - 20.0);
+        h.view.fit();
+        h.frame(vec![]);
+        assert!(h.view.scene_rect.center().distance(initial.center()) < 0.1);
+        assert!(h.view.scene_rect.contains_rect(rack_bounds(&h.rack)));
     }
 
     #[test]

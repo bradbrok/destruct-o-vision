@@ -5,11 +5,13 @@ mod art;
 mod cli;
 mod demo;
 mod dialog;
+mod library;
 mod modules;
 mod movie_editor;
 mod panel;
 mod rack;
 mod rack_view;
+mod theme;
 mod ui;
 
 /// Held by tests that replace the app's global registries (module types
@@ -38,7 +40,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::rack::Rack;
 use crate::rack_view::ProbeView;
-use crate::ui::{AppUi, PATCH_EXT, UiAction};
+use crate::ui::{AppUi, UiAction};
 
 /// How often a hidden rack window checks whether it became visible.
 const OCCLUDED_PROBE: Duration = Duration::from_millis(250);
@@ -303,6 +305,7 @@ impl AppState {
             event_loop.create_window(
                 Window::default_attributes()
                     .with_title("Destruct-O-Vision")
+                    .with_min_inner_size(LogicalSize::new(720.0, 480.0))
                     .with_inner_size(LogicalSize::new(1440.0, 900.0)),
             )?,
         );
@@ -335,6 +338,7 @@ impl AppState {
         let output_config = surface_config(&output_surface, &adapter, output_window.inner_size());
 
         let egui_ctx = egui::Context::default();
+        theme::install(&egui_ctx);
         let egui_state = egui_winit::State::new(
             egui_ctx,
             egui::ViewportId::ROOT,
@@ -453,6 +457,7 @@ impl AppState {
                 seconds: f64::from(seconds),
             });
         }
+        state.rack_window.window.focus_window();
         Ok(state)
     }
 
@@ -544,6 +549,10 @@ impl AppState {
         // would loop forever. The redraw itself schedules the next one.
         let wants_repaint = response.repaint && !matches!(event, WindowEvent::RedrawRequested);
         match event {
+            WindowEvent::CloseRequested if self.rack.modified => {
+                self.ui.pending = Some(UiAction::Quit);
+                self.rack_window.window.request_redraw();
+            }
             WindowEvent::CloseRequested => self.quit(event_loop),
             WindowEvent::Resized(size) => {
                 self.rack_window.config.width = size.width.max(1);
@@ -554,7 +563,7 @@ impl AppState {
             }
             WindowEvent::RedrawRequested => {
                 self.run_scripted(event_loop, options);
-                self.redraw_rack();
+                self.redraw_rack(event_loop);
             }
             WindowEvent::Occluded(occluded) => {
                 self.rack_window.occluded = occluded;
@@ -689,7 +698,12 @@ impl AppState {
 
     fn apply(&mut self, action: UiAction) {
         match action {
-            UiAction::SetRaster(std) => self.engine.send(Command::SetRaster(std)),
+            UiAction::SetRaster(std) => {
+                if self.engine.stats().raster != std {
+                    self.rack.modified = true;
+                    self.engine.send(Command::SetRaster(std));
+                }
+            }
             UiAction::ShowOutput => {
                 self.output.shown = true;
                 self.output.window.set_visible(true);
@@ -697,6 +711,7 @@ impl AppState {
                 self.sync_output_visibility();
             }
             UiAction::Fullscreen(index) => {
+                self.apply(UiAction::ShowOutput);
                 let monitor = self.output.window.available_monitors().nth(index);
                 self.output
                     .window
@@ -802,7 +817,7 @@ impl AppState {
                         self.modules.reload();
                         self.modules_changed();
                         self.set_status(format!(
-                            "Created {}: edit it and save, and the module reloads (Add > Processors)",
+                            "Created {}. Edit and save to reload it in the module library.",
                             path.display()
                         ));
                     }
@@ -834,10 +849,8 @@ impl AppState {
                 Some(path) => self.save(path),
                 None => self.ui.save_as = Some(ui::patch_name(&self.rack)),
             },
-            UiAction::SaveAs(name) => {
-                let file = Path::new(&name).with_extension(PATCH_EXT);
-                self.save(ui::patch_dir().join(file));
-            }
+            UiAction::SaveAs(path) => self.save(path),
+            UiAction::Quit => unreachable!("handled in the window event loop"),
             UiAction::ChooseMovie(id) => self.choose_movie(id),
         }
     }
@@ -854,7 +867,7 @@ impl AppState {
         }
     }
 
-    fn redraw_rack(&mut self) {
+    fn redraw_rack(&mut self, event_loop: &ActiveEventLoop) {
         let frame_start = Instant::now();
         self.ui_frames.tick(frame_start);
         if !self.ui_captures.is_empty() {
@@ -990,6 +1003,10 @@ impl AppState {
         });
         drop(frame);
         for action in actions {
+            if matches!(action, UiAction::Quit) {
+                self.quit(event_loop);
+                return;
+            }
             self.apply(action);
         }
         self.sync_engine();
