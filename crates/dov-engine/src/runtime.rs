@@ -324,15 +324,15 @@ fn takes_samples(kernel: Kernel) -> bool {
     matches!(kernel, Kernel::Vector | Kernel::Composite(CompositeOp::Rf))
 }
 
-/// An XY display's working state: the beam's energy this field, in fixed
+/// A Vector or Scan Processor display's working state: the beam's energy this field, in fixed
 /// point per sample of the field's lines, and the phosphor's glow per
 /// sample of the whole frame.
-struct VectorState {
+struct BeamState {
     accum: wgpu::Buffer,
     glow: wgpu::Buffer,
 }
 
-impl VectorState {
+impl BeamState {
     fn new(device: &wgpu::Device, raster: &RasterStd) -> Self {
         let (width, height) = raster.active_size();
         let buffer = |label, samples: u32| {
@@ -344,8 +344,8 @@ impl VectorState {
             })
         };
         Self {
-            accum: buffer("vector beam", raster.active_lines_per_field),
-            glow: buffer("vector phosphor", height),
+            accum: buffer("beam energy", raster.active_lines_per_field),
+            glow: buffer("phosphor", height),
         }
     }
 }
@@ -431,8 +431,8 @@ enum Slot {
     },
     /// What the module's behavior handed over this field.
     Samples,
-    VectorBeam,
-    VectorGlow,
+    BeamEnergy,
+    Phosphor,
 }
 
 /// How many workgroups a pass needs.
@@ -487,7 +487,7 @@ struct Instance {
     ring: Option<Ring>,
     /// For kernels that read their behavior's samples.
     samples: Option<wgpu::Buffer>,
-    vector: Option<VectorState>,
+    beam: Option<BeamState>,
     /// What each stage of a staged kernel stores for the passes after it.
     stages: Vec<wgpu::TextureView>,
     /// Per output: its brightness meter, when a cable takes it into a control input.
@@ -519,7 +519,7 @@ impl Instance {
             tv: None,
             ring: None,
             samples: None,
-            vector: None,
+            beam: None,
             stages: Vec::new(),
             meters: desc.outputs.iter().map(|_| None).collect(),
             text: None,
@@ -711,7 +711,7 @@ impl Runtime {
             inst.tv = None;
             inst.ring = None;
             inst.samples = None;
-            inst.vector = None;
+            inst.beam = None;
             inst.stages.clear();
             inst.meters.iter_mut().for_each(|m| *m = None);
         }
@@ -804,8 +804,8 @@ impl Runtime {
                 Kernel::Composite(CompositeOp::Tv) if inst.tv.is_none() => {
                     inst.tv = Some(TvState::new(device, &raster));
                 }
-                Kernel::Vector if inst.vector.is_none() => {
-                    inst.vector = Some(VectorState::new(device, &raster));
+                Kernel::Scan | Kernel::Vector if inst.beam.is_none() => {
+                    inst.beam = Some(BeamState::new(device, &raster));
                 }
                 Kernel::Staged { stages, .. } if inst.stages.is_empty() => {
                     inst.stages = stages
@@ -976,11 +976,11 @@ impl Runtime {
                         Some(b) => b.as_entire_binding(),
                         None => return Vec::new(),
                     },
-                    Slot::VectorBeam => match &inst.vector {
+                    Slot::BeamEnergy => match &inst.beam {
                         Some(v) => v.accum.as_entire_binding(),
                         None => return Vec::new(),
                     },
-                    Slot::VectorGlow => match &inst.vector {
+                    Slot::Phosphor => match &inst.beam {
                         Some(v) => v.glow.as_entire_binding(),
                         None => return Vec::new(),
                     },
@@ -1098,6 +1098,7 @@ impl Runtime {
             Kernel::Pointwise(_)
             | Kernel::LineScan(_)
             | Kernel::Staged { .. }
+            | Kernel::Scan
             | Kernel::Vector
             | Kernel::Control => {}
         }
@@ -1473,7 +1474,7 @@ impl Runtime {
                 0,
                 bytemuck::bytes_of(&self.uniforms(i, info, field)),
             );
-            if let Some(v) = &inst.vector {
+            if let Some(v) = &inst.beam {
                 // The beam's energy is counted afresh each field.
                 encoder.clear_buffer(&v.accum, 0, None);
             }
@@ -1875,19 +1876,27 @@ fn pass_specs(ty: &ModuleType) -> Result<Vec<PassSpec>, String> {
                 ],
             }
         }
-        Kernel::Vector => {
-            let mut glow = vec![(0, Uniforms), (20, VectorBeam), (21, VectorGlow)];
+        Kernel::Scan | Kernel::Vector => {
+            let mut glow = vec![(0, Uniforms), (20, BeamEnergy), (21, Phosphor)];
             outputs(&mut glow);
+            let mut beam = vec![(0, Uniforms), (20, BeamEnergy)];
+            let (draw, display, dispatch) = if matches!(desc.kernel, Kernel::Scan) {
+                beam.extend((0..desc.inputs.len()).map(|j| (INPUT_BINDING_BASE + j as u32, Input(j))));
+                (codegen::SCAN_BEAM, codegen::SCAN_GLOW, Dispatch::Pixels)
+            } else {
+                beam.push((SAMPLES_BINDING, Samples));
+                (codegen::VECTOR_BEAM, codegen::VECTOR_GLOW, Dispatch::Points)
+            };
             vec![
                 PassSpec {
-                    label: "vector beam",
-                    source: codegen::vector_shader(codegen::VECTOR_BEAM),
-                    slots: vec![(0, Uniforms), (SAMPLES_BINDING, Samples), (20, VectorBeam)],
-                    dispatch: Dispatch::Points,
+                    label: "beam",
+                    source: codegen::beam_shader(draw),
+                    slots: beam,
+                    dispatch,
                 },
                 PassSpec {
-                    label: "vector glow",
-                    source: codegen::vector_shader(codegen::VECTOR_GLOW),
+                    label: "phosphor",
+                    source: codegen::beam_shader(display),
                     slots: glow,
                     dispatch: Dispatch::Pixels,
                 },
@@ -1976,7 +1985,7 @@ fn layout_entry(binding: u32, slot: Slot, ty: &ModuleType) -> wgpu::BindGroupLay
         Slot::TvScan => storage_buffer(false),
         Slot::TvDecodedWrite => storage_texture(SIGNAL_FORMAT),
         Slot::Samples => storage_buffer(true),
-        Slot::VectorBeam | Slot::VectorGlow => storage_buffer(false),
+        Slot::BeamEnergy | Slot::Phosphor => storage_buffer(false),
         Slot::Stage { write: false, .. } => texture(false),
         Slot::Stage { write: true, .. } => storage_texture(STAGE_FORMAT),
         Slot::Ring => wgpu::BindingType::Texture {
@@ -2135,6 +2144,16 @@ mod tests {
     ) -> Runtime {
         let mut runtime = Runtime::new(device, raster);
         runtime.set_patch(device, snap);
+        run_fields(device, queue, &mut runtime, fields);
+        runtime
+    }
+
+    fn run_fields(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        runtime: &mut Runtime,
+        fields: std::ops::Range<u64>,
+    ) {
         for field in fields {
             let mut encoder = device.create_command_encoder(&Default::default());
             runtime.run_field(
@@ -2152,7 +2171,6 @@ mod tests {
             runtime.after_submit();
             wait(device);
         }
-        runtime
     }
 
     /// Rows of R'G'B' samples.
@@ -2163,8 +2181,18 @@ mod tests {
 
     /// The first output of module `id`.
     fn picture(device: &wgpu::Device, queue: &wgpu::Queue, runtime: &Runtime, id: u64) -> Picture {
+        picture_port(device, queue, runtime, id, 0)
+    }
+
+    fn picture_port(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        runtime: &Runtime,
+        id: u64,
+        output: usize,
+    ) -> Picture {
         let inst = runtime.instances.iter().find(|i| i.id == ModuleId(id)).unwrap();
-        let texture = &inst.outputs[0].as_ref().unwrap().texture;
+        let texture = &inst.outputs[output].as_ref().unwrap().texture;
         let size = texture.size();
         let bytes_per_row = (size.width * 8).next_multiple_of(256);
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2219,6 +2247,130 @@ mod tests {
             picture(&device, &queue, &runtime, 1),
             picture(&device, &queue, &runtime, 2),
         ])
+    }
+
+    #[test]
+    fn scan_flat_full_raster_preserves_sample_positions() {
+        // Unpatched Z passes full current. At zero tilt the beam lands back
+        // on the source, even on the second field of a woven frame.
+        let set = [
+            ("lines", 0.0),
+            ("size", 1.0),
+            ("tilt", 0.0),
+            ("spot", 0.0),
+            ("base", 0.0),
+            ("persist", 0.0),
+            ("bright", 1.0),
+        ];
+        for raster in [RasterStd::progressive(97, 65, 60.0), RasterStd::NTSC] {
+            let Some([input, output]) = through("dov.scan", "sig", &set, raster) else {
+                eprintln!("Skipping Scan Processor readback: no GPU available");
+                return;
+            };
+            for (src, dst) in input.iter().flatten().zip(output.iter().flatten()) {
+                // Blue is at full strength on the white phosphor.
+                let expected = 1.0 - (-src[0]).exp();
+                assert!((expected - dst[2]).abs() < 0.004, "{src:?} -> {dst:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_edge_on_folds_sweeps_and_reverses_relief() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("Skipping Scan Processor readback: no GPU available");
+            return;
+        };
+        // Seen edge-on, all sixteen sweeps fall onto one diagonal. Deflect
+        // both axes by a fixed CV and reverse the ramp's slope with Relief.
+        let ramp = module(1, "dov.ramps", &[]);
+        let cv = module(2, "dov.macros", &[("a", 0.5)]);
+        let scan = |id, relief| {
+            module(
+                id,
+                "dov.scan",
+                &[
+                    ("lines", 7.0),
+                    ("size", 1.0),
+                    ("tilt", 90.0),
+                    ("relief", relief),
+                    ("center", 0.5),
+                    ("base", 1.0),
+                    ("spot", 0.0),
+                    ("bright", 0.1),
+                    ("x_gain", 0.25),
+                    ("y_gain", 0.125),
+                ],
+            )
+        };
+        let up = scan(3, 0.5);
+        let down = scan(4, -0.5);
+        let cables = [&up, &down]
+            .into_iter()
+            .flat_map(|m| [cable(&ramp, m, "sig"), cable(&cv, m, "x"), cable(&cv, m, "y")])
+            .collect();
+        let snap = PatchSnapshot {
+            cables,
+            modules: vec![ramp, cv, up, down],
+        };
+        let runtime = run(
+            &device,
+            &queue,
+            RasterStd::progressive(128, 128, 60.0),
+            &snap,
+            0..1,
+        );
+        for (id, y) in [(3, 40), (4, 72)] {
+            let pixels = picture(&device, &queue, &runtime, id);
+            // Source column 96 is displaced 16 px right and 8 px up. The
+            // sixteen overlapping charges light a spot brighter than one.
+            assert!(pixels[y][112][2] > 0.3, "peak missing for {id}");
+            assert_eq!(pixels[56][112][2], 0.0);
+            assert!(pixels.iter().all(|row| row[..15].iter().all(|p| p[2] == 0.0)));
+        }
+    }
+
+    #[test]
+    fn scan_blanked_beam_decays_in_milliseconds_on_each_parity() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("Skipping Scan Processor readback: no GPU available");
+            return;
+        };
+        let gate = module(1, "dov.macros", &[("a", 1.0)]);
+        let scan = module(
+            2,
+            "dov.scan",
+            &[
+                ("lines", 0.0),
+                ("size", 1.0),
+                ("tilt", 0.0),
+                ("base", 1.0),
+                ("persist", 50.0),
+            ],
+        );
+        let slot = gate.ty.desc.param_index("a").unwrap();
+        let snap = PatchSnapshot {
+            cables: vec![cable(&gate, &scan, "z")],
+            modules: vec![gate, scan],
+        };
+        let mut runtime = run(&device, &queue, RasterStd::NTSC, &snap, 0..2);
+        let lit = picture(&device, &queue, &runtime, 2);
+        snap.modules[0].params.set(slot, 0.0);
+        run_fields(&device, &queue, &mut runtime, 2..4);
+        let faded = picture(&device, &queue, &runtime, 2);
+        let decay = (-2000.0 / (50.0 * RasterStd::NTSC.field_rate_hz())).exp() as f32;
+        for row in [0, 1] {
+            assert!(lit[row][100][2] > 0.9);
+            assert!((faded[row][100][2] / lit[row][100][2] - decay).abs() < 0.002);
+        }
+        runtime.set_raster(&device, RasterStd::progressive(64, 64, 30.0));
+        run_fields(&device, &queue, &mut runtime, 4..5);
+        assert!(
+            picture(&device, &queue, &runtime, 2)
+                .iter()
+                .flatten()
+                .all(|p| p[2] == 0.0)
+        );
     }
 
     #[test]
@@ -2380,6 +2532,110 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{}: {}", spec.label, e.emit_to_string(&spec.source)));
             }
+        }
+    }
+
+    #[test]
+    fn hill_ridges_follow_phase_inside_a_stationary_dome() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("Skipping Hill readback: no GPU available");
+            return;
+        };
+        // Half a second at half a turn per second equals a manual quarter turn.
+        let snap = PatchSnapshot {
+            modules: vec![
+                module(1, "dov.hill", &[("rate", 0.5)]),
+                module(2, "dov.hill", &[("rate", 0.0), ("phase", 0.25)]),
+                module(3, "dov.hill", &[("rate", 0.0)]),
+            ],
+            cables: vec![],
+        };
+        let raster = RasterStd::progressive(128, 128, 60.0);
+        let mut runtime = run(&device, &queue, raster, &snap, 0..1);
+        run_fields(&device, &queue, &mut runtime, 30..31);
+        let terrain = picture(&device, &queue, &runtime, 1);
+        let manual = picture(&device, &queue, &runtime, 2);
+        let start = picture(&device, &queue, &runtime, 3);
+        let dome = picture_port(&device, &queue, &runtime, 1, 1);
+        assert_eq!(dome, picture_port(&device, &queue, &runtime, 3, 1));
+        assert!(dome[64][64][0] > 0.99 && dome[0][0][0] == 0.0);
+        let mut change = 0.0_f32;
+        for y in 0..128 {
+            for x in 0..128 {
+                let v = terrain[y][x][0];
+                assert!(v >= 0.0 && v <= dome[y][x][0]);
+                assert!((v - manual[y][x][0]).abs() < 1e-3);
+                change = change.max((v - start[y][x][0]).abs());
+            }
+        }
+        assert!(change > 0.1, "phase barely moved the ridges: {change}");
+
+        let rate = snap.modules[0].ty.desc.param_index("rate").unwrap();
+        snap.modules[0].params.set(rate, 0.0);
+        run_fields(&device, &queue, &mut runtime, 45..46);
+        assert_eq!(terrain, picture(&device, &queue, &runtime, 1));
+        snap.modules[0].params.set(rate, -0.5);
+        run_fields(&device, &queue, &mut runtime, 75..76);
+        assert_eq!(start, picture(&device, &queue, &runtime, 1));
+    }
+
+    #[test]
+    fn yoke_step_rings_and_couples_but_only_the_driven_axis_holds_dc() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("Skipping Yoke readback: no GPU available");
+            return;
+        };
+        // A control at 0.5 is positive drive even in Video mode. With the
+        // coils coupled, Y picks up the edge but not the steady X current.
+        let step = module(1, "dov.macros", &[("a", 0.5)]);
+        let yoke = module(2, "dov.yoke", &[("ringing", 0.8), ("cross", 0.6), ("slew", 20.0)]);
+        let snap = PatchSnapshot {
+            cables: vec![cable(&step, &yoke, "x")],
+            modules: vec![step, yoke],
+        };
+        let runtime = run(&device, &queue, RasterStd::NTSC, &snap, 0..2);
+        let x = picture(&device, &queue, &runtime, 2);
+        let y = picture_port(&device, &queue, &runtime, 2, 1);
+        assert!(x[0][0][0].abs() < 0.01);
+        assert!(x[0].iter().any(|p| p[0] > 0.55));
+        assert!(y[0].iter().any(|p| p[0].abs() > 0.05));
+        assert!((x[0].last().unwrap()[0] - 0.492).abs() < 0.003);
+        assert!(y[0].last().unwrap()[0].abs() < 0.001);
+        // Both fields start each line at rest, with no tail from the previous one.
+        assert!(x.iter().all(|line| line == &x[0]));
+        assert!(y.iter().all(|line| line == &y[0]));
+    }
+
+    #[test]
+    fn contour_slices_a_ramp_at_seven_thresholds() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("Skipping Contour readback: no GPU available");
+            return;
+        };
+        // Eight 32-pixel terraces. A quarter-spacing window extends four
+        // samples to either side of each crossing, with no stripe at the rails.
+        let ramp = module(1, "dov.ramps", &[]);
+        let contour = module(2, "dov.contour", &[("knee", 0.0), ("width", 0.25)]);
+        let snap = PatchSnapshot {
+            cables: vec![cable(&ramp, &contour, "sig")],
+            modules: vec![ramp, contour],
+        };
+        let raster = RasterStd::progressive(256, 32, 60.0);
+        let runtime = run(&device, &queue, raster, &snap, 0..1);
+        let steps = picture(&device, &queue, &runtime, 2);
+        let lines = picture_port(&device, &queue, &runtime, 2, 1);
+        let bands = picture_port(&device, &queue, &runtime, 2, 2);
+        let solar = picture_port(&device, &queue, &runtime, 2, 3);
+        for x in 0..256 {
+            let level = x / 32;
+            let offset = x % 32;
+            let stripe = (level > 0 && offset < 4) || (level < 7 && offset >= 28);
+            let ramp = (offset as f32 + 0.5) / 32.0;
+            let folded = if level % 2 == 0 { ramp } else { 1.0 - ramp };
+            assert!((steps[0][x][0] - level as f32 / 7.0).abs() < 1e-3, "Steps at {x}");
+            assert_eq!(lines[0][x][0], f32::from(stripe), "Lines at {x}");
+            assert_eq!(bands[0][x][0], (level % 2) as f32, "Bands at {x}");
+            assert!((solar[0][x][0] - folded).abs() < 1e-3, "Solar at {x}");
         }
     }
 }

@@ -9,6 +9,10 @@ pub fn draw(p: &Painter, area: Rect, desc: &ModuleDesc, ink: Color32, accent: Co
     if area.height() < 14.0 || area.width() < 24.0 || !p.clip_rect().intersects(area) {
         return;
     }
+    if desc.id == "dov.hill" {
+        raster(p, area, ink, accent);
+        return;
+    }
     let print = Print {
         p,
         center: area.center(),
@@ -32,6 +36,28 @@ pub fn draw(p: &Painter, area: Rect, desc: &ModuleDesc, ink: Color32, accent: Co
                 _ => print.vortex(),
             },
         }
+    }
+}
+
+/// A mountain of sweeps for the deflection modules, in two inks.
+pub fn raster(p: &Painter, area: Rect, ink: Color32, accent: Color32) {
+    let print = Print {
+        p,
+        center: area.center(),
+        half: area.shrink(2.0).size() * 0.5,
+        ink,
+        accent,
+    };
+    for i in 0..10 {
+        let y = i as f32 / 9.0;
+        let pen = Stroke::new(1.45, if i == 5 { ink } else { accent });
+        print.curve(48, pen, |t| {
+            let x = 2.0 * t - 1.0;
+            let r = 1.0 - x * x;
+            let peak = 0.68 + 0.32 * (x * 9.0 + y * 3.0).cos();
+            let height = r * r * peak * (0.7 + 0.65 * (PI * y).sin());
+            print.at(x, 1.28 * y - 0.34 - height)
+        });
     }
 }
 

@@ -162,6 +162,115 @@ pub fn audio() -> Rack {
     rack
 }
 
+/// Two drifting oscillator voltages drive the deflection coils. The
+/// comparator ladder folds the height signal and blanks alternate bands.
+pub fn wobbulator() -> Rack {
+    let mut rack = Rack::default();
+    let mut add = |kind: &str, row: i32| {
+        let ty = dov_modules::find(kind).unwrap_or_else(|| panic!("missing module {kind}"));
+        rack.add_module(ty, row, rack.row_end(row))
+    };
+    let h = add("dov.vco", 0);
+    let v = add("dov.vco", 0);
+    let contour = add("dov.contour", 0);
+    let yoke = add("dov.yoke", 0);
+    let lfo = add("dov.lfo", 1);
+    let scan = add("dov.scan", 1);
+    let output = add("dov.output", 1);
+
+    set(&rack, h, "multiple", 2.0);
+    set(&rack, h, "sync", 1.0);
+    set_cv(&rack, h, "phase", 0.48);
+    set(&rack, v, "range", 1.0);
+    set(&rack, v, "multiple", 1.0);
+    set(&rack, v, "detune", 0.10);
+    set(&rack, yoke, "bandwidth", 128.0);
+    set(&rack, yoke, "ringing", 0.68);
+    set(&rack, yoke, "cross", 0.29);
+    set(&rack, lfo, "rate", 0.085);
+    set(&rack, lfo, "offset", -0.5);
+    set_cv(&rack, scan, "turn", 0.065);
+    for (param, value) in [
+        ("base", 0.18),
+        ("center", 0.5),
+        ("relief", 0.21),
+        ("tilt", 48.0),
+        ("turn", 6.0),
+        ("size", 0.66),
+        ("x_gain", 0.16),
+        ("y_gain", 0.13),
+        ("bright", 1.8),
+        ("spot", 0.19),
+        ("persist", 38.0),
+        ("phosphor", 2.0),
+    ] {
+        set(&rack, scan, param, value);
+    }
+    for (from, out, to, inp) in [
+        (v, "out", h, "phase_cv"),
+        (h, "out", contour, "sig"),
+        (h, "out", yoke, "x"),
+        (v, "out", yoke, "y"),
+        (contour, "solar", scan, "sig"),
+        (contour, "bands", scan, "z"),
+        (yoke, "x_out", scan, "x"),
+        (yoke, "y_out", scan, "y"),
+        (lfo, "out", scan, "turn_cv"),
+        (scan, "out", output, "sig"),
+    ] {
+        rack.connect(addr(from, out), addr(to, inp), None);
+    }
+    rack.demo_name = Some("Wobbulator");
+    rack.clear_history();
+    rack
+}
+
+/// A breathing relief. Contour excites the horizontal coil at the edges
+/// of the ridges while the underlying picture deflects the vertical coil.
+pub fn scan() -> Rack {
+    let mut rack = Rack::default();
+    let mut add = |kind: &str, row: i32| {
+        let ty = dov_modules::find(kind).unwrap_or_else(|| panic!("missing module {kind}"));
+        rack.add_module(ty, row, rack.row_end(row))
+    };
+    let hill = add("dov.hill", 0);
+    let contour = add("dov.contour", 0);
+    let yoke = add("dov.yoke", 0);
+    let lfo = add("dov.lfo", 1);
+    let scan = add("dov.scan", 1);
+    let output = add("dov.output", 1);
+
+    set(&rack, hill, "ridges", 0.92);
+    set(&rack, contour, "width", 0.23);
+    set(&rack, yoke, "mode", 1.0);
+    set(&rack, yoke, "cross", 0.35);
+    set(&rack, yoke, "ringing", 0.48);
+    set(&rack, lfo, "rate", 0.055);
+    set(&rack, lfo, "offset", -0.5);
+    set(&rack, scan, "center", 0.16);
+    set(&rack, scan, "spot", 0.32);
+    set(&rack, scan, "x_gain", 0.013);
+    set(&rack, scan, "y_gain", 0.055);
+    set(&rack, scan, "lines", 4.0);
+    set_cv(&rack, scan, "turn", 0.035);
+
+    for (from, out, to, inp) in [
+        (hill, "terrain", contour, "sig"),
+        (contour, "lines", yoke, "x"),
+        (hill, "terrain", yoke, "y"),
+        (hill, "terrain", scan, "sig"),
+        (yoke, "x_out", scan, "x"),
+        (yoke, "y_out", scan, "y"),
+        (lfo, "out", scan, "turn_cv"),
+        (scan, "out", output, "sig"),
+    ] {
+        rack.connect(addr(from, out), addr(to, inp), None);
+    }
+    rack.demo_name = Some("Scan Processor");
+    rack.clear_history();
+    rack
+}
+
 /// The analog signal path: oscillator patterns encoded to composite, through
 /// a VCR and a cable into a TV. A field-locked VCO waits on Inject; turn up
 /// Macros A to push it into the sync and watch the TV lose lock.
@@ -627,6 +736,17 @@ mod tests {
         let schedule = dov_engine::graph::schedule(&rack.snapshot());
         assert!(schedule.warnings.is_empty(), "{:?}", schedule.warnings);
         assert_eq!(rack.snapshot().cables.len(), rack.cables.len());
+    }
+
+    #[test]
+    fn scan_patches_are_fully_wired() {
+        for (rack, count) in [(scan(), 8), (wobbulator(), 10)] {
+            let snap = rack.snapshot();
+            let schedule = dov_engine::graph::schedule(&snap);
+            assert!(schedule.warnings.is_empty(), "{:?}", schedule.warnings);
+            assert_eq!(snap.cables.len(), count);
+            assert!(schedule.output.is_some());
+        }
     }
 
     #[test]

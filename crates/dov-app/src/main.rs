@@ -54,7 +54,7 @@ const USAGE: &str = "\
 usage: destructovision [options]
   --patch FILE           open a patch (default: the demo patch)
   --demo NAME            start from a built-in patch: showcase (the default) | feedback | analog |
-                         time | lab | glitch | camera | audio | empty,
+                         scan | wobbulator | time | lab | glitch | camera | audio | empty,
                          or tv[:stage,...], e.g. tv:vcr,cable (Encoder -> stages -> TV)
   --set TYPE:PARAM=VAL   set a param on every module of a type, e.g. dov.vcr:tracking=0.5
   --raster NAME          ntsc | pal | 720p | 1080p (default ntsc), or a size and frame rate,
@@ -387,6 +387,8 @@ impl AppState {
             previews,
             rack: match options.demo.as_deref() {
                 Some("analog") => demo::analog(),
+                Some("scan") => demo::scan(),
+                Some("wobbulator") => demo::wobbulator(),
                 Some("time") => demo::time(),
                 Some("lab") => demo::lab(),
                 Some("glitch") => demo::glitch(),
@@ -829,6 +831,14 @@ impl AppState {
             }
             UiAction::LoadAnalogDemo => {
                 self.rack = demo::analog();
+                self.ui.rack_view.fit();
+            }
+            UiAction::LoadScanDemo => {
+                self.rack = demo::scan();
+                self.ui.rack_view.fit();
+            }
+            UiAction::LoadWobbulator => {
+                self.rack = demo::wobbulator();
                 self.ui.rack_view.fit();
             }
             UiAction::LoadCameraDemo => {

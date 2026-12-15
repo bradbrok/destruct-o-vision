@@ -3,7 +3,9 @@
 // -1..1 across the screen's graticule, a square 0.9 picture heights across.
 
 // The beam's energy is counted in 1/4096ths of a point's worth.
-const ENERGY_SCALE: f32 = 4096.0;
+fn energy_scale() -> f32 {
+    return 4096.0;
+}
 
 // Where the screen point `p` lands: samples across and lines down this field.
 fn to_field(p: vec2<f32>) -> vec2<f32> {

@@ -14,13 +14,13 @@ The showcase patch, which the app opens with, works like this:
 
 The tearing, noise bars and soft color all come from the emulated signal, not from a filter. [Watch the full demo video](https://github.com/bradbrok/destruct-o-vision/releases/download/v0.1.1/destruct-o-vision-demo.mp4) (15 s, 60 fps).
 
-**Status: pre-alpha.** The app has a VCV-style rack: modules sit on rails, and you patch them with cables. It ships with 56 modules:
-- **Sources:** VCO, Ramps, Shape, Noise, a live Camera and a Movie player (macOS), Text, 3D Text, 3D Object, and Vector (an XY display that draws audio with its beam)
-- **Processing:** Mixer, Blend (two inputs, all of Photoshop's blend modes), VCA, Folder, Keyer, Chroma Key, a line-scan Filter, Blur (its radius takes video-rate CV, for blurring parts of the picture), Edge, Posterize
+**Status: pre-alpha.** The app has a VCV-style rack: modules sit on rails, and you patch them with cables. It ships with 60 modules:
+- **Sources:** VCO, Ramps, Hill, Shape, Noise, a live Camera and a Movie player (macOS), Text, 3D Text, 3D Object, and Vector (an XY display that draws audio with its beam)
+- **Processing:** Mixer, Blend (two inputs, all of Photoshop's blend modes), VCA, Folder, Keyer, Chroma Key, a line-scan Filter, Blur (its radius takes video-rate CV, for blurring parts of the picture), Edge, Posterize, Contour
 - **Color:** Colorize, RGB Combine/Split
 - **Space & time:** Feedback frame store (with hue, blur and a key inside the loop), Delay (echo, freeze, and slit-scan through its Time CV), Displace, Mirror, Mosaic, Tile (repeat, mirror or brick grids that scroll), Transform (zoom, rotate, stretch, move), Warp (swirl, bulge, ripple, wave), Polar (planet, tunnel, unwrap), Kaleido
 - **Analog signal path:** Encoder, Inject, Cable, RF (broadcast and tuning), VCR (six tape formats, with Pause and Search), TBC, TV
-- **Analog picture:** Tube Camera (lag, comet tails, bloom, burn), Telecine (3:2 pulldown, grain, dust, scratches), Fields (interlace gone wrong)
+- **Analog picture:** Scan Processor, Yoke, Tube Camera (lag, comet tails, bloom, burn), Telecine (3:2 pulldown, grain, dust, scratches), Fields (interlace gone wrong)
 - **Digital glitch:** Datamosh, Pixel Sort, JPEG (real compression, and corruption), Slice (tearing), Bits (bitwise ops between pictures)
 - **Control:** LFO (Hz, or a note value on the global tempo; Trig output), Macros, Audio In (any connected input and channel, picked by name; a resonant low/band/high-pass filter into an envelope follower, with Gate and Trig), MIDI Notes (pitch, gate, velocity, trigger), MIDI CC (four controllers, with learn)
 - **I/O:** Monitor, Output, CRT
@@ -66,12 +66,25 @@ Built-in demo patches (also under **File › Demo patches**):
 - `--demo showcase` (the default)
 - `--demo feedback`
 - `--demo analog`
+- `--demo scan` (Scan Processor draws a moving landscape in white phosphor)
+- `--demo wobbulator` (two drifting oscillators twist the raster into amber ribbons)
 - `--demo time` (delays and chroma key)
 - `--demo lab` (3D text over swirling feedback, with video driving a control jack)
 - `--demo glitch` (a spinning torus datamoshed between keyframes on each bar, then pixel-sorted, JPEG-crushed and torn)
 - `--demo camera`
 - `--demo audio` (the kick drum pumps a feedback tunnel; the hi-hats fold the oscillators)
 - `--demo tv:vcr,cable`, a minimal Encoder → stages → TV chain
+
+### Patch the scan beam
+
+![White ridges drawn by the Scan Processor and the amber folds of Wobbulator](media/scan.jpg)
+
+Open **File › Demo patches › Scan Processor**. Each bright part of the picture lifts a sweep. Where sweeps overlap, the phosphor gets brighter. Try **16 Lines** to see individual traces, then **Full** to draw every line in the field. Turn **Relief** below zero to carve valleys. **Persist** sets the afterglow in milliseconds.
+
+- **Hill** makes the moving terrain. Stop **Rate** at zero to freeze it or go negative to run backward. Try the **Dome** output for a smooth surface.
+- **Contour** splits brightness at seven levels. Patch **Bands** into the processor’s **Z** jack to blank alternate bands, or **Lines** to light just the crossings. Unplug **Z** for full beam current.
+- **Yoke** drives the **X** and **Y** deflection jacks. In **Wobbulator**, turn up **Ringing** and sweep **Coil freq**. **Couple** lets a sharp change on one axis kick the other. The coils start each line at rest.
+- **Try a face.** Patch **Movie** or **Camera** through **Filter** into **Scan Processor → In**. Start with a low-pass cutoff around 0.25 MHz at NTSC, unplug **X** and **Y**, then bring up **Tilt** until the features stand out. Raise **Base** to reveal the raster in the shadows.
 
 **In the rack:**
 - **Find a module.** Click **+ Module** or press Tab or Cmd+K. Search by name, ID or description, then use the arrow keys and Enter. Double-click an empty rail to add at that spot. Right-click still opens the category menus.

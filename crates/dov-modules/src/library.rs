@@ -44,12 +44,14 @@ static BUILTINS: &[Builtin] = &[
     Builtin::Rust(&VCO),
     file!("noise.wgsl"),
     file!("shape.wgsl"),
+    Builtin::Rust(&HILL),
     file!("mixer.wgsl"),
     file!("blend.wgsl"),
     file!("vca.wgsl"),
     file!("fold.wgsl"),
     file!("keyer.wgsl"),
     file!("filter.wgsl"),
+    file!("contour.wgsl"),
     file!("colorize.wgsl"),
     file!("combine.wgsl"),
     file!("split.wgsl"),
@@ -58,6 +60,8 @@ static BUILTINS: &[Builtin] = &[
     Builtin::Rust(&MACROS),
     Builtin::Rust(&AUDIO_IN),
     Builtin::Rust(&VECTOR),
+    Builtin::Rust(&SCAN),
+    file!("yoke.wgsl"),
     Builtin::Rust(&MIDI_NOTES),
     Builtin::Rust(&MIDI_CC),
     file!("output.wgsl"),
@@ -112,6 +116,38 @@ pub(crate) fn builtins() -> Vec<&'static ModuleType> {
 }
 
 // ---------------------------------------------------------------- sources
+
+static HILL: ModuleType = ModuleType {
+    desc: ModuleDesc {
+        id: "dov.hill",
+        name: "Hill",
+        category: Category::Source,
+        description: "Shape horizontal and vertical ramps into a smooth Dome and a moving Terrain \
+            of folded ridges. Patch Terrain into Scan Processor for relief. Stop Rate at zero to \
+            hold the shape, turn it negative to run backward, or patch a saw into Phase CV.",
+        inputs: &[],
+        outputs: &[
+            PortDesc::new("terrain", "Terrain", MONO),
+            PortDesc::new("dome", "Dome", MONO),
+        ],
+        params: &[
+            ParamDesc::knob("size", "Size", 0.1, 1.0, 0.52).video_cv(),
+            ParamDesc::knob("ridges", "Ridges", 0.0, 1.0, 0.75).video_cv(),
+            ParamDesc::knob("rate", "Rate", -0.5, 0.5, 0.08)
+                .unit("Hz")
+                .control_cv(),
+            ParamDesc::knob("x", "X", -1.0, 1.0, 0.0).video_cv(),
+            ParamDesc::knob("y", "Y", -1.0, 1.0, 0.0).video_cv(),
+            ParamDesc::knob("phase", "Phase", 0.0, 1.0, 0.0).video_cv(),
+        ],
+        screen: false,
+        ring: None,
+        text: None,
+        kernel: Kernel::Pointwise(include_str!("kernels/hill.wgsl")),
+    },
+    behavior: Some(|| Box::new(crate::behaviors::Hill::default())),
+    origin: Origin::BuiltIn,
+};
 
 static VCO: ModuleType = ModuleType {
     desc: ModuleDesc {
@@ -379,6 +415,58 @@ static MACROS: ModuleType = ModuleType {
         kernel: Kernel::Control,
     },
     behavior: Some(|| Box::new(Macros)),
+    origin: Origin::BuiltIn,
+};
+
+// The scan shaders read the knobs in this order. The first four jacks
+// run at video rate; Relief, Tilt and Turn take independent control CVs.
+static SCAN: ModuleType = ModuleType {
+    desc: ModuleDesc {
+        id: "dov.scan",
+        name: "Scan Processor",
+        category: Category::Analog,
+        description: "A Rutt/Etra-style video beam draws the raster one sweep at a time. Patch a picture into In. \
+            Relief turns brightness into height above Center, Tilt tips the surface toward you \
+            and Turn spins it. X and Y bend the beam directly. Z controls its light, with a \
+            full signal when unpatched. Raise Base to see the lines in the shadows. Where \
+            sweeps cross, the phosphor burns brighter.",
+        inputs: &[
+            PortDesc::new("sig", "In", MONO),
+            PortDesc::new("x", "X", MONO),
+            PortDesc::new("y", "Y", MONO),
+            PortDesc::new("z", "Z", MONO).default_value(1.0),
+        ],
+        outputs: &[PortDesc::new("out", "Out", RGB)],
+        params: &[
+            ParamDesc::knob("relief", "Relief", -1.5, 1.5, 0.52).control_cv(),
+            ParamDesc::knob("center", "Center", 0.0, 1.0, 0.24),
+            ParamDesc::knob("tilt", "Tilt", -90.0, 90.0, 39.0)
+                .unit("°")
+                .control_cv(),
+            ParamDesc::knob("turn", "Turn", -180.0, 180.0, 0.0)
+                .unit("°")
+                .control_cv(),
+            ParamDesc::knob("size", "Size", 0.1, 2.0, 0.88),
+            ParamDesc::knob("x_gain", "X gain", -1.0, 1.0, 0.2),
+            ParamDesc::knob("y_gain", "Y gain", -1.0, 1.0, 0.2),
+            ParamDesc::choice(
+                "lines",
+                "Lines",
+                &["Full", "192", "128", "96", "64", "48", "32", "16"],
+            )
+            .default_choice(3),
+            ParamDesc::knob("bright", "Bright", 0.0, 12.0, 3.8),
+            ParamDesc::knob("spot", "Spot", 0.0, 1.0, 0.25),
+            ParamDesc::knob("persist", "Persist", 0.0, 600.0, 28.0).unit("ms"),
+            ParamDesc::knob("base", "Base", 0.0, 1.0, 0.09),
+            ParamDesc::choice("phosphor", "Phosphor", &["Green", "Blue", "Amber", "White"]).default_choice(3),
+        ],
+        screen: true,
+        ring: None,
+        text: None,
+        kernel: Kernel::Scan,
+    },
+    behavior: None,
     origin: Origin::BuiltIn,
 };
 
