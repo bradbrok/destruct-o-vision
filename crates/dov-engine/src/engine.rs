@@ -654,6 +654,7 @@ impl Engine {
             Ok(movie) => {
                 log::info!("recording a movie to {}", path.display());
                 self.movie = Some(movie);
+                let _ = self.events.send(EngineEvent::MovieStarted(Instant::now()));
             }
             Err(e) => {
                 log::error!("movie {}: {e}", path.display());

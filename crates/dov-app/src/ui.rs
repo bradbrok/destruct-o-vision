@@ -69,6 +69,24 @@ pub enum UiAction {
     ChooseMovie(ModuleId),
 }
 
+#[derive(Clone, Copy)]
+pub enum MovieState {
+    Idle,
+    Starting,
+    Recording(std::time::Instant),
+    Finishing,
+}
+
+impl MovieState {
+    fn action(self) -> Option<UiAction> {
+        match self {
+            Self::Idle => Some(UiAction::StartMovie(dov_io::Codec::H264)),
+            Self::Starting | Self::Recording(_) => Some(UiAction::StopMovie),
+            Self::Finishing => None,
+        }
+    }
+}
+
 pub struct FrameData<'a> {
     pub stats: EngineStats,
     pub output_preview: egui::TextureId,
@@ -79,8 +97,7 @@ pub struct FrameData<'a> {
     pub ui_frames: IntervalSummary,
     pub status: Option<&'a str>,
     pub modules: ModulesView<'a>,
-    /// How long the movie being recorded has run.
-    pub movie: Option<std::time::Duration>,
+    pub movie: MovieState,
 }
 
 /// The user's modules folder, for the Modules menu.
@@ -208,13 +225,7 @@ impl AppUi {
         probe
     }
 
-    fn shortcuts(
-        &mut self,
-        ui: &mut Ui,
-        rack: &mut Rack,
-        movie: Option<std::time::Duration>,
-        actions: &mut Vec<UiAction>,
-    ) {
+    fn shortcuts(&mut self, ui: &mut Ui, rack: &mut Rack, movie: MovieState, actions: &mut Vec<UiAction>) {
         if self.library.is_open()
             || self.help
             || self.pending.is_some()
@@ -239,7 +250,7 @@ impl AppUi {
             rack.undo();
         }
         if shortcut(Modifiers::COMMAND, Key::R) {
-            actions.push(record_action(movie));
+            actions.extend(movie.action());
         }
         if shortcut(Modifiers::COMMAND, Key::K) || shortcut(Modifiers::NONE, Key::Tab) {
             self.library.open(None);
@@ -335,9 +346,9 @@ impl AppUi {
     fn status_line(&mut self, ui: &mut Ui, rack: &Rack, f: &FrameData) {
         ui.horizontal(|ui| {
             let compact = ui.available_width() <= 870.0;
-            if let Some(running) = f.movie {
+            if let MovieState::Recording(since) = f.movie {
                 led(ui, RED);
-                ui.colored_label(RED, format!("REC {}", clock(running)));
+                ui.colored_label(RED, format!("REC {}", clock(since.elapsed())));
             }
             if compact {
                 if rack.modified {
@@ -574,18 +585,20 @@ impl AppUi {
                     ui.close();
                 }
                 match f.movie {
-                    Some(running) => {
-                        let stop = egui::Button::new(format!("Stop recording ({})", clock(running)))
-                            .shortcut_text(
-                                ui.ctx()
-                                    .format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::R)),
-                            );
+                    MovieState::Finishing => {
+                        ui.weak("Finishing movie…");
+                    }
+                    MovieState::Starting | MovieState::Recording(_) => {
+                        let stop = egui::Button::new("Stop recording").shortcut_text(
+                            ui.ctx()
+                                .format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::R)),
+                        );
                         if ui.add(stop).clicked() {
                             actions.push(UiAction::StopMovie);
                             ui.close();
                         }
                     }
-                    None => {
+                    MovieState::Idle => {
                         let h264 = egui::Button::new("Record movie (H.264)").shortcut_text(
                             ui.ctx()
                                 .format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::R)),
@@ -819,26 +832,41 @@ impl AppUi {
         ui.add_space(3.0);
         ui.horizontal(|ui| {
             let button = vec2((width - ui.spacing().item_spacing.x) / 2.0, 31.0);
-            let title = f
-                .movie
-                .map_or_else(|| "Record".into(), |d| format!("Stop  {}", clock(d)));
-            let color = if f.movie.is_some() { RED } else { TEXT };
-            let record = ui.add_sized(
-                button,
-                egui::Button::new(RichText::new(format!("    {title}")).color(color)),
+            let (title, color, hint) = match f.movie {
+                MovieState::Idle => ("Record".to_string(), TEXT, "Record an H.264 movie"),
+                MovieState::Starting => ("Starting…".to_string(), ACCENT, "Cancel recording"),
+                MovieState::Recording(since) => {
+                    (format!("Stop  {}", clock(since.elapsed())), RED, "Stop recording")
+                }
+                MovieState::Finishing => ("Finishing…".to_string(), MUTED, "Saving the movie"),
+            };
+            let action = f.movie.action();
+            let offset = ui
+                .painter()
+                .layout_no_wrap(title.clone(), egui::TextStyle::Button.resolve(ui.style()), color)
+                .size()
+                .x
+                * 0.5
+                + 6.0;
+            let record = ui.add_enabled(
+                action.is_some(),
+                egui::Button::new(RichText::new(format!("    {title}")).color(color)).min_size(button),
             );
-            let pos = record.rect.center() - vec2(if f.movie.is_some() { 35.0 } else { 26.0 }, 0.0);
-            if f.movie.is_some() {
-                ui.painter()
-                    .rect_filled(egui::Rect::from_center_size(pos, vec2(9.0, 9.0)), 1.0, RED);
-            } else {
-                ui.painter().circle_filled(pos, 4.5, RED);
+            let pos = record.rect.center() - vec2(offset, 0.0);
+            match f.movie {
+                MovieState::Recording(_) => {
+                    ui.painter()
+                        .rect_filled(egui::Rect::from_center_size(pos, vec2(9.0, 9.0)), 1.0, RED);
+                }
+                MovieState::Idle => {
+                    ui.painter().circle_filled(pos, 4.5, RED);
+                }
+                _ => {
+                    ui.painter().circle_stroke(pos, 4.5, (1.5, color));
+                }
             }
-            if record
-                .on_hover_text("Start or stop recording an H.264 movie")
-                .clicked()
-            {
-                actions.push(record_action(f.movie));
+            if record.on_hover_text(hint).clicked() {
+                actions.extend(action);
             }
             if ui
                 .add_sized(button, egui::Button::new("Snapshot"))
@@ -1215,14 +1243,6 @@ fn led(ui: &mut Ui, color: Color32) -> egui::Response {
     response
 }
 
-fn record_action(movie: Option<std::time::Duration>) -> UiAction {
-    if movie.is_some() {
-        UiAction::StopMovie
-    } else {
-        UiAction::StartMovie(dov_io::Codec::H264)
-    }
-}
-
 pub fn patch_name(rack: &Rack) -> String {
     rack.path.as_ref().and_then(|p| p.file_stem()).map_or_else(
         || rack.demo_name.unwrap_or("Untitled").into(),
@@ -1323,6 +1343,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recorder_controls_follow_the_writer_lifecycle() {
+        assert!(matches!(MovieState::Idle.action(), Some(UiAction::StartMovie(_))));
+        assert!(matches!(MovieState::Starting.action(), Some(UiAction::StopMovie)));
+        assert!(matches!(
+            MovieState::Recording(std::time::Instant::now()).action(),
+            Some(UiAction::StopMovie)
+        ));
+        assert!(MovieState::Finishing.action().is_none());
+    }
+
+    #[test]
     fn the_record_shortcut_and_clock_read_right() {
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |_| {})
@@ -1400,7 +1431,7 @@ mod tests {
                 count: 0,
                 errors: &[],
             },
-            movie: None,
+            movie: MovieState::Idle,
         };
         let key = |key| egui::Event::Key {
             key,
