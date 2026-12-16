@@ -28,6 +28,19 @@ impl RackModule {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum PanelSource {
+    Existing(ModuleId),
+    New(&'static ModuleType),
+}
+
+/// The same layout is used for the drag preview and its single undo step.
+pub struct Placement {
+    pub source: PanelSource,
+    pub pos: (i32, i32),
+    pub positions: BTreeMap<ModuleId, (i32, i32)>,
+}
+
 #[derive(Default)]
 pub struct Rack {
     pub modules: Vec<RackModule>,
@@ -383,11 +396,14 @@ impl Rack {
     }
 
     pub fn add_module(&mut self, ty: &'static ModuleType, row: i32, col: i32) -> ModuleId {
+        let col = self.free_column(row, col, panel::layout(&ty.desc).hp);
         self.checkpoint();
+        self.insert_module(ty, (row, col))
+    }
+
+    fn insert_module(&mut self, ty: &'static ModuleType, pos: (i32, i32)) -> ModuleId {
         let id = ModuleId(self.next_id.max(1));
         self.next_id = id.0 + 1;
-        let hp = panel::layout(&ty.desc).hp;
-        let col = self.free_column(row, col, hp, None);
         let params = ParamBank::new(&ty.desc.default_slots());
         if let Some(spec) = ty.desc.text {
             params.set_text(spec.default);
@@ -395,7 +411,7 @@ impl Rack {
         self.modules.push(RackModule {
             id,
             ty,
-            pos: (row, col),
+            pos,
             params: Arc::new(params),
         });
         self.dirty = true;
@@ -440,16 +456,70 @@ impl Rack {
         }
     }
 
-    /// Moves a module, sliding it sideways to the nearest free space.
-    pub fn move_module(&mut self, id: ModuleId, row: i32, col: i32) {
-        let Some(hp) = self.module(id).map(RackModule::hp) else {
-            return;
+    /// Keep the requested slot fixed. Neighbors on each side slide just
+    /// enough to make room, stopping at the first gap that absorbs the move.
+    pub fn placement(&self, source: PanelSource, pos: (i32, i32)) -> Option<Placement> {
+        let (row, col) = pos;
+        let mut positions = BTreeMap::new();
+        let (moving, hp, from_left) = match source {
+            PanelSource::Existing(id) => {
+                let m = self.module(id)?;
+                if m.pos != pos {
+                    positions.insert(id, pos);
+                }
+                (Some(id), m.hp(), m.pos.0 == row && m.pos.1 < col)
+            }
+            PanelSource::New(ty) => (None, panel::layout(&ty.desc).hp, false),
         };
-        let col = self.free_column(row.max(0), col, hp, Some(id));
-        let pos = (row.max(0), col);
-        if let Some(i) = self.modules.iter().position(|m| m.id == id && m.pos != pos) {
-            self.checkpoint();
-            self.modules[i].pos = pos;
+        let mut neighbors: Vec<_> = self
+            .modules
+            .iter()
+            .filter(|m| Some(m.id) != moving && m.pos.0 == row)
+            .map(|m| (m.pos.1, m.hp(), m.id))
+            .collect();
+        neighbors.sort_unstable();
+        // Compare centers in half HP. At an exact tie, swap toward the
+        // vacated slot so dragging onto the next identical panel works.
+        let center = 2 * i64::from(col) + i64::from(hp);
+        let split = neighbors.partition_point(|&(x, width, _)| {
+            let other = 2 * i64::from(x) + i64::from(width);
+            other < center || (other == center && from_left)
+        });
+        let mut edge = col;
+        for &(x, width, id) in neighbors[..split].iter().rev() {
+            edge = edge.checked_sub(width)?;
+            if x <= edge {
+                break;
+            }
+            positions.insert(id, (row, edge));
+        }
+        edge = col.checked_add(hp)?;
+        for &(x, width, id) in &neighbors[split..] {
+            if x >= edge {
+                break;
+            }
+            positions.insert(id, (row, edge));
+            edge = edge.checked_add(width)?;
+        }
+        Some(Placement {
+            source,
+            pos,
+            positions,
+        })
+    }
+
+    pub fn place(&mut self, placement: Placement) {
+        if placement.positions.is_empty() && matches!(placement.source, PanelSource::Existing(_)) {
+            return;
+        }
+        self.checkpoint();
+        for m in &mut self.modules {
+            if let Some(&pos) = placement.positions.get(&m.id) {
+                m.pos = pos;
+            }
+        }
+        if let PanelSource::New(ty) = placement.source {
+            self.insert_module(ty, placement.pos);
         }
     }
 
@@ -501,15 +571,14 @@ impl Rack {
     }
 
     /// Nearest column to `col` where an `hp`-wide module fits in `row`.
-    pub fn free_column(&self, row: i32, col: i32, hp: i32, ignore: Option<ModuleId>) -> i32 {
+    fn free_column(&self, row: i32, col: i32, hp: i32) -> i32 {
         let taken: Vec<(i32, i32)> = self
             .modules
             .iter()
-            .filter(|m| m.pos.0 == row && Some(m.id) != ignore)
+            .filter(|m| m.pos.0 == row)
             .map(|m| (m.pos.1, m.pos.1 + m.hp()))
             .collect();
-        let fits = |c: i32| c >= 0 && taken.iter().all(|&(a, b)| c + hp <= a || c >= b);
-        let col = col.max(0);
+        let fits = |c: i32| taken.iter().all(|&(a, b)| c + hp <= a || c >= b);
         (0..)
             .flat_map(|d| [col + d, col - d])
             .find(|&c| fits(c))
@@ -564,6 +633,39 @@ mod tests {
             module: id,
             port: port.into(),
         }
+    }
+
+    #[test]
+    fn inserting_a_wide_panel_previews_both_sides_without_moving_other_rows() {
+        let mut rack = Rack::default();
+        let ty = dov_modules::find("dov.fold").unwrap();
+        let hp = panel::layout(&ty.desc).hp;
+        for col in [-2 * hp, -hp, 0, hp, 20 * hp] {
+            rack.add_module(ty, 0, col);
+        }
+        rack.add_module(ty, -1, 0);
+        rack.clear_history();
+        let before = rack.to_patch();
+        let scan = dov_modules::find("dov.scan").unwrap();
+        let half = panel::layout(&scan.desc).hp / 2;
+        let preview = rack.placement(PanelSource::New(scan), (0, -half)).unwrap();
+        assert_eq!(rack.to_patch(), before);
+        rack.place(preview);
+        let positions: Vec<_> = rack.modules.iter().map(|m| m.pos).collect();
+        assert_eq!(
+            positions,
+            [
+                (0, -half - 2 * hp),
+                (0, -half - hp),
+                (0, half),
+                (0, half + hp),
+                (0, 20 * hp),
+                (-1, 0),
+                (0, -half),
+            ]
+        );
+        assert!(rack.undo() && !rack.can_undo());
+        assert_eq!(rack.to_patch(), before);
     }
 
     #[test]

@@ -88,6 +88,7 @@ Open **File › Demo patches › Scan Processor**. Each bright part of the pictu
 
 **In the rack:**
 - **Find a module.** Click **+ Module** or press Tab or Cmd+K. Search by name, ID or description, then use the arrow keys and Enter. Double-click an empty rail to add at that spot. Right-click still opens the category menus.
+- **Place a module.** Drag a library result onto a rail, or grab a panel by its title to move it. The orange outline marks the drop and nearby panels slide aside. Press Esc to cancel, Cmd+Z to undo the whole move, or F to fit the rack again.
 - **Patch.** Drag between jacks. Compatible jacks light up. Drag a plugged input to move its cable, drop on empty space to disconnect, or press Esc to cancel. One Undo restores both connections if you replace a cable.
 - **Trace a signal.** Hover a jack to highlight its cables and inspect video or control levels. Press C to dim the other cables while adjusting knobs.
 - **Navigate.** Double-click a module title or click its block in the rack overview to focus it. Drag in the overview to pan. Pinch or Cmd+scroll to zoom, click the percentage for 100%, and press F to fit the patch.
