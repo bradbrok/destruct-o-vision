@@ -18,6 +18,7 @@ pub struct Library {
     query: String,
     category: Option<Category>,
     selected: usize,
+    drag: Option<Module>,
 }
 
 impl Library {
@@ -34,6 +35,11 @@ impl Library {
         self.open
     }
 
+    /// A dragged result belongs to the rack until release or cancellation.
+    pub fn take_drag(&mut self) -> Option<Module> {
+        self.drag.take()
+    }
+
     pub fn show(&mut self, ctx: &egui::Context) -> Option<(Module, Option<Position>)> {
         if !self.open {
             return None;
@@ -48,7 +54,13 @@ impl Library {
             .backdrop_color(Color32::from_black_alpha(145))
             .show(ctx, |ui| self.contents(ui));
         if modal.should_close() {
+            self.drag = None;
             self.open = false;
+            return None;
+        }
+        if self.drag.is_some() {
+            self.open = false;
+            ctx.request_repaint();
             return None;
         }
         let module = modal.inner?;
@@ -70,7 +82,7 @@ impl Library {
                     ui.close();
                 }
                 if !compact {
-                    ui.label(RichText::new("Up / Down to browse  ·  Enter to add").color(MUTED));
+                    ui.label(RichText::new("↑ ↓ Browse  ·  Enter to add  ·  Drag to place").color(MUTED));
                 }
             });
         });
@@ -211,7 +223,9 @@ impl Library {
                     if selected && reveal {
                         row.scroll_to_me(None);
                     }
-                    if row.clicked() {
+                    if row.drag_started_by(egui::PointerButton::Primary) {
+                        self.drag = Some(module);
+                    } else if row.clicked() {
                         choice = Some(module);
                     }
                 }
@@ -278,12 +292,16 @@ fn search_modules(query: &str) -> Vec<Module> {
     ranked.into_iter().map(|(_, module)| module).collect()
 }
 
+fn module_row_id(id: &str) -> Id {
+    Id::unique(("library module", id))
+}
+
 fn module_row(ui: &mut Ui, module: Module, selected: bool) -> egui::Response {
     let d = &module.desc;
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 53.0));
     let row = ui
-        .interact(rect, ui.make_persistent_id(d.id), egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+        .interact(rect, module_row_id(d.id), egui::Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::Grab);
     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, d.name));
     if !ui.is_rect_visible(rect) {
         return row;
@@ -340,6 +358,7 @@ fn module_row(ui: &mut Ui, module: Module, selected: bool) -> egui::Response {
         ui.strong(d.name);
         ui.label(d.description);
         ui.weak(d.id);
+        ui.weak("Click to add or drag onto the rack");
         if let Origin::File { path, package } = &module.origin {
             if let Some(package) = package {
                 ui.weak(format!("{} {}", package.id, package.version));
@@ -395,6 +414,49 @@ mod tests {
         )
         .drop_without_applying_deltas();
         selection
+    }
+
+    #[test]
+    fn a_result_can_be_clicked_at_the_insertion_point_or_dragged_onto_the_rack() {
+        let _guard = crate::test_lock();
+        let at = Some((2, 37));
+        for size in [vec2(1200.0, 800.0), vec2(440.0, 380.0)] {
+            for drag in [false, true] {
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx);
+                let mut library = Library::default();
+                library.open(at);
+                // Let the modal measure itself and settle in the center.
+                for _ in 0..3 {
+                    frame(&ctx, &mut library, size, vec![]);
+                }
+                let id = search_modules("")[0].desc.id;
+                let start = ctx.read_response(module_row_id(id)).unwrap().rect.center();
+                let button = |pos, pressed| Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(&ctx, &mut library, size, vec![Event::PointerMoved(start)]);
+                assert!(frame(&ctx, &mut library, size, vec![button(start, true)]).is_none());
+                assert!(library.take_drag().is_none());
+                if drag {
+                    let end = egui::pos2(8.0, start.y);
+                    assert!(frame(&ctx, &mut library, size, vec![Event::PointerMoved(end)]).is_none());
+                    assert!(!library.is_open());
+                    assert_eq!(library.take_drag().unwrap().desc.id, id);
+                    assert!(frame(&ctx, &mut library, size, vec![button(end, false)]).is_none());
+                } else {
+                    let (picked, requested) =
+                        frame(&ctx, &mut library, size, vec![button(start, false)]).unwrap();
+                    assert_eq!(picked.desc.id, id);
+                    assert_eq!(requested, at);
+                }
+                assert!(!library.is_open());
+                assert!(library.take_drag().is_none());
+            }
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::art::LoadedArt;
 use crate::dialog;
 use crate::movie_editor::{self, MovieEditor};
 use crate::panel::{self, ATTEN_R, Element, HP, JACK_R, KNOB_R, Placed, ROW_H};
-use crate::rack::{Rack, RackModule};
+use crate::rack::{PanelSource, Placement, Rack, RackModule};
 use crate::theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,16 +47,14 @@ struct CableDrag {
 }
 
 struct ModuleDrag {
-    id: ModuleId,
-    grab: Vec2,
-    origin: Pos2,
+    source: PanelSource,
+    grab_x: f32,
 }
 
 /// Edits collected while drawing and applied afterwards.
 enum Action {
     /// Push a state captured before an in-place param edit.
     Undo(Box<Patch>),
-    Move(ModuleId, i32, i32),
     Repatch(PortAddr, Option<PortAddr>),
     Connect(PortAddr, PortAddr),
     Disconnect(PortAddr),
@@ -187,6 +185,55 @@ impl RackView {
         }
     }
 
+    /// Hand off an already-held result as the library modal closes.
+    pub fn drag_from_library(&mut self, ty: &'static ModuleType) {
+        self.module_drag = Some(ModuleDrag {
+            source: PanelSource::New(ty),
+            grab_x: panel::layout(&ty.desc).size().x * 0.5,
+        });
+    }
+
+    /// A deliberate placement pins the viewport until the user asks to fit.
+    pub fn add_at(&mut self, rack: &mut Rack, ty: &'static ModuleType, pos: (i32, i32)) {
+        if let Some(placement) = rack.placement(PanelSource::New(ty), pos) {
+            rack.place(placement);
+            self.auto_fit = false;
+        }
+    }
+
+    fn drag_preview(&mut self, ui: &Ui, rack: &mut Rack) -> Option<Placement> {
+        let drag = self.module_drag.as_ref()?;
+        let (pointer, released, held) = ui.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.primary_released(),
+                i.pointer.primary_down(),
+            )
+        });
+        let preview = pointer
+            .map(|p| self.to_global.inverse() * p)
+            .filter(|p| ui.clip_rect().contains(*p))
+            .and_then(|p| {
+                let row = (p.y / ROW_H).floor() as i32;
+                let col = ((p.x - drag.grab_x) / HP).round() as i32;
+                rack.placement(drag.source, (row, col))
+            });
+        if released || !held {
+            self.module_drag = None;
+            if released && let Some(placement) = preview {
+                self.auto_fit = false;
+                rack.place(placement);
+            }
+            return None;
+        }
+        ui.ctx().set_cursor_icon(if preview.is_some() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::NotAllowed
+        });
+        preview
+    }
+
     pub fn dragging(&self) -> bool {
         self.module_drag.is_some() || self.cable_drag.is_some()
     }
@@ -300,12 +347,7 @@ impl RackView {
             self.menu_at = pointer;
         }
         let at = self.menu_at.unwrap_or_default();
-        let position = |p: Pos2| {
-            (
-                (p.y / ROW_H).floor().max(0.0) as i32,
-                (p.x / HP).round().max(0.0) as i32,
-            )
-        };
+        let position = |p: Pos2| ((p.y / ROW_H).floor() as i32, (p.x / HP).round() as i32);
         if background.double_clicked() {
             self.browse_at = pointer.map(position);
         }
@@ -320,19 +362,28 @@ impl RackView {
                 actions.push(Action::Add(ty, row, col));
             }
         });
-        if self.dragging() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.dragging() && ui.input(|i| !i.focused || i.key_pressed(egui::Key::Escape)) {
             self.cable_drag = None;
             self.module_drag = None;
         }
 
-        // Jack positions first: cables and drops need every module's jacks.
-        let origin = |id: ModuleId, pos: (i32, i32), drag: &Option<ModuleDrag>| match drag {
-            Some(d) if d.id == id => d.origin,
-            _ => pos2(pos.1 as f32 * HP, pos.0 as f32 * ROW_H),
+        // Resolve the entire arrangement once so panels and cables move
+        // together. Until release this only changes where we draw them.
+        let preview = self.drag_preview(ui, rack);
+        let moving = match preview.as_ref().map(|p| p.source) {
+            Some(PanelSource::Existing(id)) => Some(id),
+            _ => None,
+        };
+        let origin = |m: &RackModule| {
+            let &(row, col) = preview
+                .as_ref()
+                .and_then(|p| p.positions.get(&m.id))
+                .unwrap_or(&m.pos);
+            pos2(col as f32 * HP, row as f32 * ROW_H)
         };
         let mut jacks = Vec::new();
         for m in &rack.modules {
-            let at = origin(m.id, m.pos, &self.module_drag);
+            let at = origin(m);
             for p in &panel::layout(&m.ty.desc).elements {
                 let (Some(center), Some((side, index))) = (p.jack_center(), jack_of(p)) else {
                     continue;
@@ -350,8 +401,8 @@ impl RackView {
 
         // Modules; the one being dragged is drawn last so it floats on top.
         let mut order: Vec<usize> = (0..rack.modules.len()).collect();
-        if let Some(d) = &self.module_drag
-            && let Some(k) = order.iter().position(|&i| rack.modules[i].id == d.id)
+        if let Some(id) = moving
+            && let Some(k) = order.iter().position(|&i| rack.modules[i].id == id)
         {
             let i = order.remove(k);
             order.push(i);
@@ -360,47 +411,37 @@ impl RackView {
             let m = &rack.modules[i];
             let (id, desc, params) = (m.id, &m.ty.desc, m.params.clone());
             let layout = panel::layout(desc);
-            let at = origin(id, m.pos, &self.module_drag);
+            let at = origin(m);
             let rect = Rect::from_min_size(at, layout.size());
             let response = ui.interact(rect, Id::unique(("panel", id)), Sense::click_and_drag());
             if response.contains_pointer() {
                 self.hovered_module = Some(id);
             }
             if response.drag_started_by(egui::PointerButton::Primary)
-                && let Some(p) = pointer
+                && let Some(press) = ui.input(|i| i.pointer.press_origin())
             {
+                // egui reports drag_started after crossing its threshold.
+                // Anchor to the original press, including that first motion.
                 self.module_drag = Some(ModuleDrag {
-                    id,
-                    grab: p - at,
-                    origin: at,
+                    source: PanelSource::Existing(id),
+                    grab_x: (self.to_global.inverse() * press).x - at.x,
                 });
-            }
-            if response.dragged()
-                && let (Some(d), Some(p)) = (&mut self.module_drag, pointer)
-                && d.id == id
-            {
-                d.origin = p - d.grab;
-            }
-            if response.drag_stopped()
-                && let Some(d) = self.module_drag.take()
-                && pointer.is_some_and(|p| clip.contains(p))
-            {
-                let row = (d.origin.y / ROW_H).round() as i32;
-                let col = (d.origin.x / HP).round() as i32;
-                actions.push(Action::Move(id, row, col));
+                ui.ctx().request_repaint();
             }
             if response.hovered() && pointer.is_some_and(|p| p.y < rect.top() + panel::HEADER_H) {
                 response.clone().on_hover_ui(|ui| {
                     ui.set_max_width(290.0);
                     ui.strong(desc.name);
                     ui.label(desc.description);
-                    ui.weak("Double-click to focus  ·  F to fit the rack");
+                    ui.weak("Drag to move  ·  Double-click to focus  ·  F to fit");
                 });
             }
             if response.double_clicked() {
                 self.focus_panel(rect);
             }
-            response.clone().on_hover_cursor(egui::CursorIcon::Grab);
+            if self.module_drag.is_none() {
+                response.clone().on_hover_cursor(egui::CursorIcon::Grab);
+            }
             response.context_menu(|ui| {
                 ui.set_max_width(310.0);
                 ui.strong(desc.name);
@@ -420,7 +461,7 @@ impl RackView {
                 }
             });
 
-            let lifted = self.module_drag.as_ref().is_some_and(|d| d.id == id);
+            let lifted = moving == Some(id);
             let pixels = ui.ctx().pixels_per_point() * self.to_global.scaling;
             let art = layout
                 .art
@@ -469,6 +510,33 @@ impl RackView {
                 };
                 self.element(ui, &ctx, placed, cell, &mut actions, &mut probe_target);
             }
+        }
+
+        if let Some(plan) = &preview {
+            let ty = match plan.source {
+                PanelSource::Existing(id) => rack.module(id).unwrap().ty,
+                PanelSource::New(ty) => ty,
+            };
+            let size = panel::layout(&ty.desc).size();
+            let (row, col) = plan.pos;
+            let rect = Rect::from_min_size(pos2(col as f32 * HP, row as f32 * ROW_H), size);
+            if moving.is_none() {
+                let paint = panel::finish(&ty.desc, false);
+                painter.rect_filled(rect, 2.0, paint.face.gamma_multiply(0.88));
+                painter.text(
+                    rect.intersect(clip).center(),
+                    egui::Align2::CENTER_CENTER,
+                    ty.desc.name,
+                    egui::FontId::proportional(14.0),
+                    paint.ink,
+                );
+            }
+            painter.rect_stroke(
+                rect,
+                2.0,
+                (2.0 / self.zoom(), theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
         }
 
         let pos_of = |end: PortEnd| jacks.iter().find(|j| j.end == end).map(|j| j.pos);
@@ -567,7 +635,6 @@ impl RackView {
         for action in actions {
             match action {
                 Action::Undo(patch) => rack.push_undo(*patch),
-                Action::Move(id, row, col) => rack.move_module(id, row, col),
                 Action::Repatch(addr, dest) => rack.repatch(&addr, dest),
                 Action::Connect(from, to) => rack.connect(from, to, None),
                 Action::Disconnect(addr) => rack.disconnect_all(&addr),
@@ -578,13 +645,11 @@ impl RackView {
                     }
                 }
                 Action::Reset(id) => rack.reset_params(id),
-                Action::Add(ty, row, col) => {
-                    let id = rack.add_module(ty, row.max(0), col.max(0));
-                    self.reveal(rack, id);
-                }
+                Action::Add(ty, row, col) => self.add_at(rack, ty, (row, col)),
                 Action::AddMovie(path, row, col) => {
                     if let Some(ty) = dov_modules::find("dov.movie") {
-                        let id = rack.add_module(ty, row.max(0), col.max(0));
+                        self.auto_fit = false;
+                        let id = rack.add_module(ty, row, col);
                         if let Some(m) = rack.module(id) {
                             m.params.set_text(&path);
                         }
@@ -1883,6 +1948,106 @@ mod tests {
 
         h.key(egui::Key::Space, Modifiers::NONE);
         assert_eq!(params.cue(), None, "played on");
+    }
+
+    fn single_panel() -> (Harness, ModuleId) {
+        let mut rack = Rack::default();
+        let id = rack.add_module(dov_modules::find("dov.output").unwrap(), 0, 0);
+        rack.clear_history();
+        (Harness::new(rack), id)
+    }
+
+    #[test]
+    fn panel_drop_stays_at_the_pointer_after_fit() {
+        let (mut h, id) = single_panel();
+        let grip = vec2(30.0, 15.0);
+        let start = h.view.to_global * (Pos2::ZERO + grip);
+        let end = start + vec2(12.0 * HP * h.view.zoom(), 0.0);
+        h.drag(start, end);
+        h.frame(vec![]);
+        let panel = module_rect(h.rack.module(id).unwrap());
+        assert!((h.view.to_global * (panel.min + grip)).distance(end) < 1.0);
+        assert_eq!(h.rack.module(id).unwrap().pos, (0, 12));
+        assert!(h.rack.undo() && !h.rack.can_undo());
+        assert!(h.rack.redo());
+        assert_eq!(h.rack.module(id).unwrap().pos, (0, 12));
+    }
+
+    #[test]
+    fn panel_drop_includes_first_and_last_motion_at_low_zoom() {
+        let (mut h, id) = single_panel();
+        h.view.set_zoom(0.5);
+        h.frame(vec![]);
+        let start = h.view.to_global * pos2(30.0, 15.0);
+        h.press(start, PointerButton::Primary, true);
+        h.frame(vec![Event::PointerMoved(start + vec2(60.0, 0.0))]);
+        h.press(start + vec2(90.0, 0.0), PointerButton::Primary, false);
+        assert_eq!(h.rack.module(id).unwrap().pos, (0, 12));
+    }
+
+    #[test]
+    fn panel_drop_can_use_rails_above_and_left_of_the_first_panel() {
+        let (mut h, id) = single_panel();
+        let start = h.view.to_global * pos2(30.0, 15.0);
+        let end = h.view.to_global * pos2(30.0 - 10.0 * HP, -70.0);
+        h.drag(start, end);
+        assert_eq!(h.rack.module(id).unwrap().pos, (-1, -10));
+        let (loaded, warnings) = Rack::from_patch(&h.rack.to_patch());
+        assert!(warnings.is_empty());
+        assert_eq!(loaded.module(id).unwrap().pos, (-1, -10));
+    }
+
+    #[test]
+    fn panel_drop_in_a_full_row_reorders_without_losing_cables() {
+        let mut rack = Rack::default();
+        let ty = dov_modules::find("dov.fold").unwrap();
+        let hp = panel::layout(&ty.desc).hp;
+        let a = rack.add_module(ty, 0, 0);
+        let b = rack.add_module(ty, 0, hp);
+        let c = rack.add_module(ty, 0, 2 * hp);
+        rack.connect(
+            PortAddr {
+                module: a,
+                port: "out".into(),
+            },
+            PortAddr {
+                module: b,
+                port: "sig".into(),
+            },
+            None,
+        );
+        rack.clear_history();
+        let original = rack.to_patch();
+        let mut h = Harness::new(rack);
+        let start = h.view.to_global * pos2(30.0, 15.0);
+        h.drag(start, start + vec2(hp as f32 * HP * h.view.zoom(), 0.0));
+        assert_eq!(h.rack.module(a).unwrap().pos, (0, hp));
+        assert_eq!(h.rack.module(b).unwrap().pos, (0, 0));
+        assert_eq!(h.rack.module(c).unwrap().pos, (0, 2 * hp));
+        assert_eq!(original.cables, h.rack.cables);
+        assert!(h.rack.undo() && !h.rack.can_undo());
+        assert_eq!(original, h.rack.to_patch());
+    }
+
+    #[test]
+    fn panel_drop_outside_or_escape_leaves_the_patch_alone() {
+        for escape in [false, true] {
+            let (mut h, _) = single_panel();
+            let original = h.rack.to_patch();
+            let start = h.view.to_global * pos2(30.0, 15.0);
+            h.press(start, PointerButton::Primary, true);
+            h.frame(vec![Event::PointerMoved(start + vec2(90.0, 0.0))]);
+            assert!(h.view.dragging());
+            let end = if escape {
+                h.key(egui::Key::Escape, Modifiers::NONE);
+                start + vec2(150.0, 0.0)
+            } else {
+                pos2(1300.0, 50.0)
+            };
+            h.press(end, PointerButton::Primary, false);
+            assert!(!h.view.dragging() && !h.rack.can_undo());
+            assert_eq!(original, h.rack.to_patch());
+        }
     }
 
     #[test]

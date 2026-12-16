@@ -214,12 +214,15 @@ impl AppUi {
         } else if self.help {
             self.help_window(ui);
         } else if let Some((ty, at)) = self.library.show(ui.ctx()) {
-            let (row, col) = at.unwrap_or_else(|| {
+            if let Some(pos) = at {
+                self.rack_view.add_at(rack, ty, pos);
+            } else {
                 let row = rack.modules.iter().map(|m| m.pos.0).max().unwrap_or(0);
-                (row, rack.row_end(row))
-            });
-            let id = rack.add_module(ty, row, col);
-            self.rack_view.reveal(rack, id);
+                let id = rack.add_module(ty, row, rack.row_end(row));
+                self.rack_view.reveal(rack, id);
+            }
+        } else if let Some(ty) = self.library.take_drag() {
+            self.rack_view.drag_from_library(ty);
         }
         probe
     }
@@ -1123,6 +1126,8 @@ impl AppUi {
                 .show(ui, |ui| {
                     for (key, label) in [
                         ("Tab  /  Cmd + K", "Search modules"),
+                        ("Drag from library", "Place a new module"),
+                        ("Drag title", "Move a module"),
                         ("Double-click rail", "Add at pointer"),
                         ("Double-click title", "Focus module"),
                         ("F", "Fit patch to window"),
@@ -1400,14 +1405,8 @@ mod tests {
         assert!(app.pending.is_none());
     }
 
-    #[test]
-    fn library_shortcut_and_typing_work_in_the_full_rack() {
-        let _guard = crate::test_lock();
-        let ctx = egui::Context::default();
-        theme::install(&ctx);
-        let mut app = AppUi::default();
-        let mut rack = crate::demo::empty();
-        let frame = FrameData {
+    fn test_frame() -> FrameData<'static> {
+        FrameData {
             stats: EngineStats::default(),
             output_preview: egui::TextureId::Managed(0),
             probe: ProbeView {
@@ -1429,7 +1428,72 @@ mod tests {
                 errors: &[],
             },
             movie: MovieState::Idle,
-        };
+        }
+    }
+
+    #[test]
+    fn library_drag_adds_once_on_the_rail_and_cancels_on_the_sidebar() {
+        use egui::{Event, PointerButton, pos2};
+        let _guard = crate::test_lock();
+        for accepted in [true, false] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut app = AppUi::default();
+            let mut rack = crate::demo::empty();
+            let original = rack.to_patch();
+            app.library.open(None);
+            let frame = test_frame();
+            let mut draw = |events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.show(ui, &mut rack, &frame, &mut vec![]);
+                    },
+                )
+                .drop_without_applying_deltas();
+            };
+            for _ in 0..3 {
+                draw(vec![]);
+            }
+            let id = egui::Id::unique(("library module", "dov.ramps"));
+            let start = ctx.read_response(id).unwrap().rect.center();
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let end = pos2(if accepted { 170.0 } else { 1150.0 }, 365.0);
+            draw(vec![Event::PointerMoved(start)]);
+            draw(vec![button(start, true)]);
+            draw(vec![Event::PointerMoved(start.lerp(end, 0.25))]);
+            draw(vec![Event::PointerMoved(end)]);
+            draw(vec![button(end, false)]);
+            draw(vec![]);
+            assert!(!app.library.is_open() && !app.rack_view.dragging());
+            if accepted {
+                assert_eq!(rack.modules.len(), 2);
+                assert_eq!(rack.modules[1].ty.desc.id, "dov.ramps");
+                assert!(rack.modules[1].pos.1 < 0);
+                assert!(rack.undo());
+            }
+            assert_eq!(rack.to_patch(), original);
+            assert!(!rack.can_undo());
+        }
+    }
+
+    #[test]
+    fn library_shortcut_and_typing_work_in_the_full_rack() {
+        let _guard = crate::test_lock();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AppUi::default();
+        let mut rack = crate::demo::empty();
+        let frame = test_frame();
         let key = |key| egui::Event::Key {
             key,
             physical_key: None,
